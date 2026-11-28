@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 500" width="980" height="500" role="img" aria-label="mcp-a2a-rust-bridge architecture diagram">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="rustGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#431407"/>
+      <stop offset="100%" stop-color="#29120B"/>
+    </linearGradient>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#60A5FA"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34D399"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#F59E0B"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="2" y="2" width="976" height="496" rx="16" fill="url(#bg)" stroke="#1F2937" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="32" y="42" fill="#F8FAFC" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="20" font-weight="700">mcp-a2a-rust-bridge — Dual-Protocol Agent Architecture</text>
+  <text x="32" y="64" fill="#94A3B8" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12.5">Single zero-unsafe Rust core exposed simultaneously over Anthropic MCP (stdio) and Google A2A (HTTP/1.1 + Agent Card)</text>
+
+  <!-- Column Labels -->
+  <text x="42" y="98" fill="#94A3B8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11" font-weight="700" letter-spacing="1.2">ORCHESTRATORS &amp; CLIENTS</text>
+  <text x="322" y="98" fill="#94A3B8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11" font-weight="700" letter-spacing="1.2">DUAL PROTOCOL ADAPTERS</text>
+  <text x="668" y="98" fill="#F59E0B" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11" font-weight="700" letter-spacing="1.2">RUST CORE ENGINE (STDLIB + SERDE)</text>
+
+  <!-- Left Column: Clients -->
+  <rect x="32" y="112" width="228" height="106" rx="12" fill="#1E293B" stroke="#3B82F6" stroke-width="1.5"/>
+  <text x="48" y="138" fill="#93C5FD" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="700">Python Orchestrator</text>
+  <text x="48" y="158" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">clients/python/demo_client.py</text>
+  <text x="48" y="179" fill="#94A3B8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5">ADK · LangGraph · Custom Eval</text>
+  <text x="48" y="198" fill="#64748B" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">Zero external pip dependencies</text>
+
+  <rect x="32" y="236" width="228" height="106" rx="12" fill="#1E293B" stroke="#10B981" stroke-width="1.5"/>
+  <text x="48" y="262" fill="#6EE7B7" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="700">Node / TypeScript Client</text>
+  <text x="48" y="282" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">clients/node/demo_client.mjs</text>
+  <text x="48" y="303" fill="#94A3B8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5">ESM · Built-in fetch · stdio pipe</text>
+  <text x="48" y="322" fill="#64748B" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">Zero external npm dependencies</text>
+
+  <rect x="32" y="360" width="228" height="106" rx="12" fill="#1E293B" stroke="#6366F1" stroke-width="1.5"/>
+  <text x="48" y="386" fill="#A5B4FC" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="700">IDE / Agent Hosts</text>
+  <text x="48" y="406" fill="#CBD5E1" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5">Claude · OpenAI · Gemini ADK</text>
+  <text x="48" y="426" fill="#94A3B8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5">MCP Host (local subprocess)</text>
+  <text x="48" y="445" fill="#94A3B8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5">A2A Peer (remote Agent Card)</text>
+
+  <!-- Middle Column: Protocol 1 (MCP) -->
+  <rect x="312" y="112" width="290" height="164" rx="12" fill="#0F1D36" stroke="#3B82F6" stroke-width="1.8"/>
+  <rect x="326" y="124" width="132" height="22" rx="6" fill="#1D4ED8"/>
+  <text x="336" y="139" fill="#EFF6FF" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11" font-weight="700">PROTOCOL 1 · MCP</text>
+  <text x="326" y="168" fill="#F8FAFC" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">mcp-a2a-bridge mcp</text>
+  <text x="326" y="190" fill="#93C5FD" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.4">JSON-RPC 2.0 over stdio (NDJSON / Content-Length)</text>
+  <text x="326" y="211" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">initialize · notifications/initialized</text>
+  <text x="326" y="229" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">ping · tools/list · tools/call</text>
+  <text x="326" y="252" fill="#94A3B8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">Guards: 4 MiB frame cap · EOF clean exit</text>
+  <text x="326" y="267" fill="#64748B" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5">State: Uninitialized → Initializing → Ready → Closed</text>
+
+  <!-- Middle Column: Protocol 2 (Google A2A) -->
+  <rect x="312" y="294" width="290" height="172" rx="12" fill="#0B2720" stroke="#10B981" stroke-width="1.8"/>
+  <rect x="326" y="306" width="184" height="22" rx="6" fill="#047857"/>
+  <text x="336" y="321" fill="#ECFDF5" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11" font-weight="700">PROTOCOL 2 · GOOGLE A2A</text>
+  <text x="326" y="350" fill="#F8FAFC" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">mcp-a2a-bridge a2a --bind ...</text>
+  <text x="326" y="372" fill="#6EE7B7" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5">Zero-dep std::net::TcpListener HTTP/1.1</text>
+  <text x="326" y="393" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">GET  /.well-known/agent.json</text>
+  <text x="326" y="411" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">POST /  (tasks/send, tasks/get, message/send)</text>
+  <text x="326" y="429" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">GET  /health</text>
+  <text x="326" y="451" fill="#94A3B8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">Guards: 5s I/O timeout · 2 MiB cap · 32 conn cap</text>
+
+  <!-- Right Column: Rust Core -->
+  <rect x="656" y="112" width="292" height="354" rx="12" fill="url(#rustGrad)" stroke="#F59E0B" stroke-width="1.8"/>
+  <rect x="672" y="126" width="166" height="22" rx="6" fill="#B45309"/>
+  <text x="682" y="141" fill="#FFFBEB" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11" font-weight="700">#![forbid(unsafe_code)]</text>
+  <text x="672" y="169" fill="#FDE68A" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13.5" font-weight="700">Unified Tools &amp; Eval Core</text>
+
+  <!-- Tool 1 -->
+  <rect x="672" y="182" width="260" height="62" rx="8" fill="#1C1917" stroke="#78350F" stroke-width="1.2"/>
+  <text x="684" y="202" fill="#FBBF24" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">1. diff_words</text>
+  <text x="684" y="220" fill="#E7E5E4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">Line Patience + Char Myers + Word-Boundary</text>
+  <text x="684" y="236" fill="#A8A29E" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5">Korean eojeol &amp; English · Lossless roundtrip</text>
+
+  <!-- Tool 2 -->
+  <rect x="672" y="254" width="260" height="62" rx="8" fill="#1C1917" stroke="#78350F" stroke-width="1.2"/>
+  <text x="684" y="274" fill="#FBBF24" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">2. evaluate_edit</text>
+  <text x="684" y="292" fill="#E7E5E4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">Draft vs Candidate vs Human Reference</text>
+  <text x="684" y="308" fill="#A8A29E" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5">Spot P/R/F1 · Exact F1 · Edit Rate · Distance</text>
+
+  <!-- Tool 3 -->
+  <rect x="672" y="326" width="260" height="56" rx="8" fill="#1C1917" stroke="#78350F" stroke-width="1.2"/>
+  <text x="684" y="346" fill="#FBBF24" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">3. batch_benchmark</text>
+  <text x="684" y="364" fill="#E7E5E4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">Multi-sample micro/macro F1 aggregation</text>
+
+  <!-- Task Ledger -->
+  <rect x="672" y="392" width="260" height="60" rx="8" fill="#1C1917" stroke="#D97706" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <text x="684" y="412" fill="#FCD34D" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">Bounded TaskLedger (A2A)</text>
+  <text x="684" y="429" fill="#E7E5E4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5">submitted → working → completed | failed</text>
+  <text x="684" y="444" fill="#A8A29E" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">Oldest-terminal-first FIFO eviction (default 1024)</text>
+
+  <!-- Connectors: Clients -> Protocols -->
+  <line x1="260" y1="164" x2="308" y2="164" stroke="#60A5FA" stroke-width="2" marker-end="url(#arrowBlue)" marker-start="url(#arrowBlue)"/>
+  <line x1="260" y1="186" x2="308" y2="338" stroke="#34D399" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#arrowGreen)"/>
+  <line x1="260" y1="278" x2="308" y2="218" stroke="#60A5FA" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#arrowBlue)"/>
+  <line x1="260" y1="302" x2="308" y2="372" stroke="#34D399" stroke-width="2" marker-end="url(#arrowGreen)" marker-start="url(#arrowGreen)"/>
+  <line x1="260" y1="398" x2="308" y2="246" stroke="#60A5FA" stroke-width="1.4" opacity="0.7" marker-end="url(#arrowBlue)"/>
+  <line x1="260" y1="422" x2="308" y2="422" stroke="#34D399" stroke-width="1.4" opacity="0.7" marker-end="url(#arrowGreen)"/>
+
+  <!-- Connectors: Protocols -> Rust Core -->
+  <line x1="602" y1="194" x2="652" y2="224" stroke="#F59E0B" stroke-width="2.2" marker-end="url(#arrowAmber)" marker-start="url(#arrowAmber)"/>
+  <line x1="602" y1="364" x2="652" y2="308" stroke="#F59E0B" stroke-width="2.2" marker-end="url(#arrowAmber)" marker-start="url(#arrowAmber)"/>
+  <line x1="602" y1="422" x2="652" y2="422" stroke="#34D399" stroke-width="2" marker-end="url(#arrowGreen)" marker-start="url(#arrowGreen)"/>
+
+  <!-- Footer -->
+  <text x="32" y="486" fill="#64748B" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">Cross-platform single binary (Windows / Linux / macOS) · Zero unwrap/expect/panic in library &amp; runtime paths · MIT License</text>
+</svg>

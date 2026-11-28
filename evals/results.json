@@ -1,0 +1,144 @@
+{
+  "generated_at_utc": "2026-11-28T18:30:24Z",
+  "environment": {
+    "os": "Windows 11",
+    "machine": "AMD64",
+    "python_version": "3.13.13",
+    "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "core_comparison": [
+    {
+      "tier": "short",
+      "language": "ko+en",
+      "draft_chars": 95,
+      "iterations": 300,
+      "rust": {
+        "tier": "short",
+        "language": "ko+en",
+        "draft_chars": 95,
+        "iterations": 300,
+        "diff_total_ms": 5.015,
+        "diff_ops_per_sec": 59826.5,
+        "diff_p50_us": 16.4,
+        "diff_p95_us": 16.9,
+        "eval_total_ms": 11.33,
+        "eval_ops_per_sec": 26478.84,
+        "eval_p50_us": 37.0,
+        "eval_p95_us": 39.7,
+        "roundtrip_ok": true
+      },
+      "python": {
+        "tier": "short",
+        "language": "ko+en",
+        "draft_chars": 95,
+        "iterations": 300,
+        "diff_total_ms": 34.913,
+        "diff_ops_per_sec": 8592.89,
+        "diff_p50_us": 112.0,
+        "diff_p95_us": 128.2,
+        "eval_total_ms": 86.404,
+        "eval_ops_per_sec": 3472.06,
+        "eval_p50_us": 277.9,
+        "eval_p95_us": 332.3
+      },
+      "diff_speedup_x": 6.96,
+      "eval_speedup_x": 7.63
+    },
+    {
+      "tier": "medium",
+      "language": "ko+en",
+      "draft_chars": 498,
+      "iterations": 300,
+      "rust": {
+        "tier": "medium",
+        "language": "ko+en",
+        "draft_chars": 498,
+        "iterations": 300,
+        "diff_total_ms": 35.077,
+        "diff_ops_per_sec": 8552.71,
+        "diff_p50_us": 112.5,
+        "diff_p95_us": 124.5,
+        "eval_total_ms": 123.469,
+        "eval_ops_per_sec": 2429.75,
+        "eval_p50_us": 401.6,
+        "eval_p95_us": 442.8,
+        "roundtrip_ok": true
+      },
+      "python": {
+        "tier": "medium",
+        "language": "ko+en",
+        "draft_chars": 498,
+        "iterations": 300,
+        "diff_total_ms": 464.009,
+        "diff_ops_per_sec": 646.54,
+        "diff_p50_us": 1497.5,
+        "diff_p95_us": 1828.7,
+        "eval_total_ms": 1466.9,
+        "eval_ops_per_sec": 204.51,
+        "eval_p50_us": 4801.6,
+        "eval_p95_us": 5405.7
+      },
+      "diff_speedup_x": 13.23,
+      "eval_speedup_x": 11.88
+    },
+    {
+      "tier": "long",
+      "language": "ko+en",
+      "draft_chars": 2504,
+      "iterations": 300,
+      "rust": {
+        "tier": "long",
+        "language": "ko+en",
+        "draft_chars": 2504,
+        "iterations": 300,
+        "diff_total_ms": 57.293,
+        "diff_ops_per_sec": 5236.29,
+        "diff_p50_us": 176.3,
+        "diff_p95_us": 247.4,
+        "eval_total_ms": 237.8,
+        "eval_ops_per_sec": 1261.57,
+        "eval_p50_us": 770.0,
+        "eval_p95_us": 903.4,
+        "roundtrip_ok": true
+      },
+      "python": {
+        "tier": "long",
+        "language": "ko+en",
+        "draft_chars": 2504,
+        "iterations": 300,
+        "diff_total_ms": 1104.009,
+        "diff_ops_per_sec": 271.74,
+        "diff_p50_us": 3604.4,
+        "diff_p95_us": 4284.8,
+        "eval_total_ms": 20284.624,
+        "eval_ops_per_sec": 14.79,
+        "eval_p50_us": 65381.1,
+        "eval_p95_us": 74750.5
+      },
+      "diff_speedup_x": 19.27,
+      "eval_speedup_x": 85.3
+    }
+  ],
+  "mcp_stdio_roundtrip": {
+    "transport": "mcp_stdio_ndjson",
+    "tool": "evaluate_edit",
+    "tier": "medium",
+    "calls": 100,
+    "total_ms": 82.23,
+    "ops_per_sec": 1216.07,
+    "mean_ms": 0.822,
+    "p50_ms": 0.797,
+    "p95_ms": 1.045
+  },
+  "a2a_http_roundtrip": {
+    "transport": "a2a_http_localhost",
+    "method": "tasks/send (evaluate_edit)",
+    "tier": "medium",
+    "calls": 100,
+    "total_ms": 1334.19,
+    "ops_per_sec": 74.95,
+    "mean_ms": 13.34,
+    "p50_ms": 15.825,
+    "p95_ms": 18.519
+  }
+}

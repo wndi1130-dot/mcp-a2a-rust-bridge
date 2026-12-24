@@ -505,6 +505,11 @@ fn diff_texts_raw_with_budget(
 
     let mut out = Vec::with_capacity(merged.len());
     let mut est_bytes = 0usize;
+    let mut old_sentences = BlockCursor::new();
+    let mut new_sentences = BlockCursor::new();
+    let mut paragraphs = BlockCursor::new();
+    // Edits in one sentence share its word count.
+    let mut counted: Option<((usize, usize), usize)> = None;
     for (i, sp) in merged.iter().enumerate() {
         if i % CHECKPOINT_INTERVAL == 0 {
             limits.check()?;
@@ -518,13 +523,25 @@ fn diff_texts_raw_with_budget(
         } else {
             EditKind::Replace
         };
-        let (ss, se) = sentence_bounds_with_limits(&oc, sp.os, sp.oe, limits)?;
-        let (ts, te) = sentence_bounds_with_limits(&nc, sp.ns, sp.ne, limits)?;
+        let (ss, se) = sentence_bounds(&mut old_sentences, &oc, sp.os, sp.oe, limits)?;
+        let (ts, te) = sentence_bounds(&mut new_sentences, &nc, sp.ns, sp.ne, limits)?;
         // Count words over the untruncated sentence span so long sentences are not misclassified.
-        let old_sentence_words = count_words_chars(&oc, ss, se, limits)?;
+        let old_sentence_words = match counted {
+            Some((bounds, words)) if bounds == (ss, se) => words,
+            _ => count_words_chars(&oc, ss, se, limits)?,
+        };
+        counted = Some(((ss, se), old_sentence_words));
         let old_sentence = truncate_chars(&oc, ss, se, MAX_SENTENCE_CHARS);
         let new_sentence = truncate_chars(&nc, ts, te, MAX_SENTENCE_CHARS);
-        let scale = classify_with_limits(&oc, sp, &old, &new, old_sentence_words, limits)?;
+        let scale = classify_with_limits(
+            &mut paragraphs,
+            &oc,
+            sp,
+            &old,
+            &new,
+            old_sentence_words,
+            limits,
+        )?;
         let section_index = section_of(&headings, sp.os);
         let section = section_index.map(|k| headings[k].1.clone());
         let ctx_b = ctx_before_with_limits(&oc, sp.os, opt.context_words, limits)?;
@@ -1018,9 +1035,8 @@ fn merge_gaps(
         }
         if let Some(last) = out.last_mut() {
             let gap: String = oc[last.oe..sp.os].iter().collect();
-            let old_left: String = oc[last.os..last.oe].iter().collect();
-            let new_left: String = nc[last.ns..last.ne].iter().collect();
-            let left_ends = ends_with_sentence(&old_left) || ends_with_sentence(&new_left);
+            let left_ends = last_word_ends_sentence(oc, last.os, last.oe)
+                || last_word_ends_sentence(nc, last.ns, last.ne);
             if !left_ends && gap_mergeable(&gap, max_gap_words) {
                 last.oe = sp.oe;
                 last.ne = sp.ne;
@@ -1032,12 +1048,19 @@ fn merge_gaps(
     Ok(out)
 }
 
-fn ends_with_sentence(s: &str) -> bool {
-    tokenize(s)
-        .iter()
-        .rev()
-        .find(|t| is_word(t))
-        .is_some_and(|t| ends_sentence(t))
+/// Whether the last word of `c[s..e]` ends a sentence. Reads backwards from `e`, so growing a
+/// merged span does not re-read the text already merged into it.
+fn last_word_ends_sentence(c: &[char], s: usize, e: usize) -> bool {
+    let mut end = e;
+    while end > s && ws(c[end - 1]) {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > s && !ws(c[start - 1]) {
+        start -= 1;
+    }
+    let word: String = c[start..end].iter().collect();
+    ends_sentence(&word)
 }
 
 fn gap_mergeable(gap: &str, max_words: usize) -> bool {
@@ -1064,41 +1087,107 @@ fn word_before_ends(c: &[char], i: usize) -> bool {
     j > 0 && TERMINATORS.contains(&c[j - 1])
 }
 
-fn sentence_bounds_with_limits(
+/// Finds the block (sentence or paragraph) around each span of a list visited in ascending order.
+///
+/// Every span used to walk to both block edges on its own, which is quadratic when one block holds
+/// thousands of edits. The previous answer is reused instead: the backward walk stops where the
+/// previous one started, and the forward walk is skipped while the span ends inside the same block.
+struct BlockCursor {
+    /// `(span start, span end, block start, block end)` of the previous lookup.
+    prev: Option<(usize, usize, usize, usize)>,
+}
+
+impl BlockCursor {
+    const fn new() -> Self {
+        Self { prev: None }
+    }
+
+    /// `starts_at(i)` says a block starts at `i > 0`; `ends_at(i)` says one ends at `i < len`.
+    fn bounds(
+        &mut self,
+        len: usize,
+        s0: usize,
+        e0: usize,
+        starts_at: impl Fn(usize) -> bool,
+        ends_at: impl Fn(usize) -> bool,
+        limits: RunLimits<'_>,
+    ) -> Result<(usize, usize), BridgeError> {
+        let prev = self.prev.filter(|&(ps, pe, _, _)| ps <= s0 && pe <= e0);
+        let mut steps = 0usize;
+        let mut s = s0;
+        while s > 0 {
+            if let Some((prev_s0, _, start, _)) = prev {
+                if s == prev_s0 {
+                    s = start;
+                    break;
+                }
+            }
+            if starts_at(s) {
+                break;
+            }
+            steps += 1;
+            if steps % CHECKPOINT_INTERVAL == 0 {
+                limits.check()?;
+            }
+            s -= 1;
+        }
+        let mut e = e0;
+        match prev {
+            Some((_, _, _, end)) if e0 <= end => e = end,
+            _ => {
+                while e < len && !ends_at(e) {
+                    steps += 1;
+                    if steps % CHECKPOINT_INTERVAL == 0 {
+                        limits.check()?;
+                    }
+                    e += 1;
+                }
+            }
+        }
+        self.prev = Some((s0, e0, s, e));
+        Ok((s, e))
+    }
+}
+
+/// A sentence ends at a newline or at whitespace that follows a terminator.
+fn sentence_break(c: &[char], i: usize) -> bool {
+    c[i] == '\n' || (ws(c[i]) && word_before_ends(c, i))
+}
+
+fn sentence_bounds(
+    cursor: &mut BlockCursor,
     c: &[char],
     s0: usize,
     e0: usize,
     limits: RunLimits<'_>,
 ) -> Result<(usize, usize), BridgeError> {
-    let mut s = s0;
-    let mut steps = 0usize;
-    while s > 0 {
-        steps += 1;
-        if steps % CHECKPOINT_INTERVAL == 0 {
-            limits.check()?;
-        }
-        let p = c[s - 1];
-        if p == '\n' || (ws(p) && word_before_ends(c, s - 1)) {
-            break;
-        }
-        s -= 1;
-    }
-    let mut e = e0;
-    let range_ends = e0 > s0 && (e0 == c.len() || ws(c[e0])) && word_before_ends(c, e0);
-    if !range_ends {
-        while e < c.len() {
-            steps += 1;
-            if steps % CHECKPOINT_INTERVAL == 0 {
-                limits.check()?;
-            }
-            let ch = c[e];
-            if ch == '\n' || (ws(ch) && word_before_ends(c, e)) {
-                break;
-            }
-            e += 1;
-        }
-    }
-    Ok((s, e))
+    cursor.bounds(
+        c.len(),
+        s0,
+        e0,
+        |i| sentence_break(c, i - 1),
+        |i| sentence_break(c, i),
+        limits,
+    )
+}
+
+/// Whether `c[s0..e0]` is all the text of its paragraph, ignoring surrounding whitespace.
+fn covers_paragraph(
+    cursor: &mut BlockCursor,
+    c: &[char],
+    s0: usize,
+    e0: usize,
+    limits: RunLimits<'_>,
+) -> Result<bool, BridgeError> {
+    let (s, e) = cursor.bounds(
+        c.len(),
+        s0,
+        e0,
+        |i| i >= 2 && c[i - 1] == '\n' && c[i - 2] == '\n',
+        |i| i + 1 < c.len() && c[i] == '\n' && c[i + 1] == '\n',
+        limits,
+    )?;
+    Ok(c[s..s0].iter().all(|&ch| ws(ch)) && c[e0..e].iter().all(|&ch| ws(ch)))
 }
 
 fn para_prefix(c: &[char], limits: RunLimits<'_>) -> Result<Vec<usize>, BridgeError> {
@@ -1128,33 +1217,6 @@ fn para_prefix(c: &[char], limits: RunLimits<'_>) -> Result<Vec<usize>, BridgeEr
     Ok(out)
 }
 
-fn paragraph_text_with_limits(
-    c: &[char],
-    s0: usize,
-    e0: usize,
-    limits: RunLimits<'_>,
-) -> Result<String, BridgeError> {
-    let is_break_at = |i: usize| i + 1 < c.len() && c[i] == '\n' && c[i + 1] == '\n';
-    let mut s = s0;
-    let mut steps = 0usize;
-    while s > 0 && !(s >= 2 && c[s - 1] == '\n' && c[s - 2] == '\n') {
-        steps += 1;
-        if steps % CHECKPOINT_INTERVAL == 0 {
-            limits.check()?;
-        }
-        s -= 1;
-    }
-    let mut e = e0;
-    while e < c.len() && !is_break_at(e) {
-        steps += 1;
-        if steps % CHECKPOINT_INTERVAL == 0 {
-            limits.check()?;
-        }
-        e += 1;
-    }
-    Ok(c[s..e].iter().collect::<String>().trim().to_string())
-}
-
 fn count_words_chars(
     c: &[char],
     s: usize,
@@ -1177,6 +1239,7 @@ fn count_words_chars(
 }
 
 fn classify_with_limits(
+    paragraphs: &mut BlockCursor,
     oc: &[char],
     sp: &Span,
     old: &str,
@@ -1191,10 +1254,7 @@ fn classify_with_limits(
     let old_toks = tokenize(old);
     let new_toks = tokenize(new);
     let ow = old_toks.iter().filter(|t| is_word(t)).count();
-    if sp.oe > sp.os
-        && ow >= 3
-        && paragraph_text_with_limits(oc, sp.os, sp.oe, limits)? == old.trim()
-    {
+    if sp.oe > sp.os && ow >= 3 && covers_paragraph(paragraphs, oc, sp.os, sp.oe, limits)? {
         return Ok(EditScale::Paragraph);
     }
     let ot = old_toks.iter().filter(|t| ends_sentence(t)).count();
@@ -1514,5 +1574,189 @@ mod tests {
         assert_eq!(res.hunks.len(), 1);
         assert!(res.hunks[0].old_sentence.chars().count() <= MAX_SENTENCE_CHARS);
         assert_eq!(res.hunks[0].scale, EditScale::Inline);
+    }
+
+    // The per-span walks the cursor replaced, kept as the reference answer.
+    fn sentence_bounds_with_limits(
+        c: &[char],
+        s0: usize,
+        e0: usize,
+        limits: RunLimits<'_>,
+    ) -> Result<(usize, usize), BridgeError> {
+        let mut s = s0;
+        let mut steps = 0usize;
+        while s > 0 {
+            steps += 1;
+            if steps % CHECKPOINT_INTERVAL == 0 {
+                limits.check()?;
+            }
+            let p = c[s - 1];
+            if p == '\n' || (ws(p) && word_before_ends(c, s - 1)) {
+                break;
+            }
+            s -= 1;
+        }
+        let mut e = e0;
+        let range_ends = e0 > s0 && (e0 == c.len() || ws(c[e0])) && word_before_ends(c, e0);
+        if !range_ends {
+            while e < c.len() {
+                steps += 1;
+                if steps % CHECKPOINT_INTERVAL == 0 {
+                    limits.check()?;
+                }
+                let ch = c[e];
+                if ch == '\n' || (ws(ch) && word_before_ends(c, e)) {
+                    break;
+                }
+                e += 1;
+            }
+        }
+        Ok((s, e))
+    }
+
+    fn paragraph_text_with_limits(
+        c: &[char],
+        s0: usize,
+        e0: usize,
+        limits: RunLimits<'_>,
+    ) -> Result<String, BridgeError> {
+        let is_break_at = |i: usize| i + 1 < c.len() && c[i] == '\n' && c[i + 1] == '\n';
+        let mut s = s0;
+        let mut steps = 0usize;
+        while s > 0 && !(s >= 2 && c[s - 1] == '\n' && c[s - 2] == '\n') {
+            steps += 1;
+            if steps % CHECKPOINT_INTERVAL == 0 {
+                limits.check()?;
+            }
+            s -= 1;
+        }
+        let mut e = e0;
+        while e < c.len() && !is_break_at(e) {
+            steps += 1;
+            if steps % CHECKPOINT_INTERVAL == 0 {
+                limits.check()?;
+            }
+            e += 1;
+        }
+        Ok(c[s..e].iter().collect::<String>().trim().to_string())
+    }
+
+    fn ends_with_sentence(s: &str) -> bool {
+        tokenize(s)
+            .iter()
+            .rev()
+            .find(|t| is_word(t))
+            .is_some_and(|t| ends_sentence(t))
+    }
+
+    /// Small xorshift generator: fixed seeds, no dependency.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            usize::try_from(self.0 % n as u64).unwrap_or(0)
+        }
+    }
+
+    fn random_text(rng: &mut Rng) -> Vec<char> {
+        const PARTS: &[&str] = &[
+            "가", "나다.", "word", "end.", "왜?", "네!\"", "(끝.)", "다.」", " ", "  ", "\t", "\n",
+            "\n\n", "\n\n\n", " \n", "3.5", ".", ")", "\u{3000}", "a",
+        ];
+        let n = 1 + rng.below(24);
+        (0..n)
+            .flat_map(|_| PARTS[rng.below(PARTS.len())].chars())
+            .collect()
+    }
+
+    #[test]
+    fn block_cursor_matches_the_per_span_walk() -> Result<(), BridgeError> {
+        let limits = RunLimits::none();
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for _ in 0..600 {
+            let c = random_text(&mut rng);
+            // Every single span, looked up on its own.
+            for s in 0..=c.len() {
+                for e in s..=c.len() {
+                    let text: String = c[s..e].iter().collect();
+                    assert_eq!(
+                        sentence_bounds(&mut BlockCursor::new(), &c, s, e, limits)?,
+                        sentence_bounds_with_limits(&c, s, e, limits)?,
+                        "{c:?} {s}..{e}"
+                    );
+                    assert_eq!(
+                        covers_paragraph(&mut BlockCursor::new(), &c, s, e, limits)?,
+                        paragraph_text_with_limits(&c, s, e, limits)? == text.trim(),
+                        "{c:?} {s}..{e}"
+                    );
+                    assert_eq!(
+                        last_word_ends_sentence(&c, s, e),
+                        ends_with_sentence(&text),
+                        "{c:?} {s}..{e}"
+                    );
+                }
+            }
+            // Random ascending spans through one shared cursor, as the diff loop uses it.
+            for _ in 0..8 {
+                let mut sentences = BlockCursor::new();
+                let mut paragraphs = BlockCursor::new();
+                let mut at = 0usize;
+                while at <= c.len() {
+                    let s = at + rng.below(3);
+                    let e = s + rng.below(4);
+                    if e > c.len() {
+                        break;
+                    }
+                    let text: String = c[s..e].iter().collect();
+                    assert_eq!(
+                        sentence_bounds(&mut sentences, &c, s, e, limits)?,
+                        sentence_bounds_with_limits(&c, s, e, limits)?,
+                        "{c:?} {s}..{e}"
+                    );
+                    if rng.below(2) == 0 {
+                        assert_eq!(
+                            covers_paragraph(&mut paragraphs, &c, s, e, limits)?,
+                            paragraph_text_with_limits(&c, s, e, limits)? == text.trim(),
+                            "{c:?} {s}..{e}"
+                        );
+                    }
+                    at = e + rng.below(2);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn block_edges_are_walked_once_however_many_spans_share_the_block() -> Result<(), BridgeError> {
+        // One line without a sentence end, edited at every fourth word.
+        let c: Vec<char> = "w k pad pad2 ".repeat(4000).chars().collect();
+        let steps = std::cell::Cell::new(0usize);
+        let looked_at = |i: usize| {
+            steps.set(steps.get() + 1);
+            sentence_break(&c, i)
+        };
+        let mut cursor = BlockCursor::new();
+        for s in (0..c.len()).step_by(13) {
+            let bounds = cursor.bounds(
+                c.len(),
+                s,
+                s + 1,
+                |i| looked_at(i - 1),
+                looked_at,
+                RunLimits::none(),
+            )?;
+            assert_eq!(bounds, (0, c.len()));
+        }
+        assert!(
+            steps.get() <= 3 * c.len(),
+            "{} steps for {} chars",
+            steps.get(),
+            c.len()
+        );
+        Ok(())
     }
 }

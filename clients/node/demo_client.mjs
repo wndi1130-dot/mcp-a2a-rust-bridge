@@ -46,17 +46,68 @@ function parseBinArg(argv) {
   return idx >= 0 && idx + 1 < argv.length ? argv[idx + 1] : null;
 }
 
+/** Hard deadline (ms) for any single MCP reply. */
+const READ_DEADLINE_MS = 10_000;
+
+/** Rejects `promise` if it does not settle within `ms`. */
+function withTimeout(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} exceeded ${ms}ms`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/** Terminates (escalating to SIGKILL) and reaps a child within bounded deadline. */
+async function terminateChild(child, graceMs = 3000) {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return;
+  }
+  child.kill();
+  const exited = await withTimeout(
+    new Promise((resolve) => child.once("close", () => resolve(true))),
+    graceMs,
+    "child termination"
+  ).catch(() => false);
+  if (!exited && child.exitCode === null && child.signalCode === null) {
+    child.kill("SIGKILL");
+    await withTimeout(
+      new Promise((resolve) => child.once("close", () => resolve(true))),
+      graceMs,
+      "child sigkill reap"
+    );
+    if (child.exitCode === null && child.signalCode === null) {
+      throw new Error(`Failed to reap child pid=${child.pid} after SIGKILL (${graceMs}ms)`);
+    }
+  }
+}
+
 async function verifyMcpStdio(binary) {
   const t0 = performance.now();
   const child = spawn(binary, ["mcp"], { stdio: ["pipe", "pipe", "pipe"] });
   const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
   const lineIter = rl[Symbol.asyncIterator]();
 
+  // Continuously drain stderr so the child can never block on a full pipe, and keep a tail for
+  // diagnostics.
+  const stderrLines = [];
+  const errRl = readline.createInterface({ input: child.stderr, crlfDelay: Infinity });
+  errRl.on("line", (line) => stderrLines.push(line));
+
   async function rpc(payload) {
-    child.stdin.write(JSON.stringify(payload) + "\n");
-    const next = await lineIter.next();
+    // Fail fast if the child exits instead of hanging forever on a dead pipe.
+    const next = await withTimeout(
+      (async () => {
+        child.stdin.write(JSON.stringify(payload) + "\n");
+        return lineIter.next();
+      })(),
+      READ_DEADLINE_MS,
+      "MCP reply"
+    );
     if (next.done) {
-      throw new Error("MCP server closed stdout unexpectedly");
+      throw new Error(
+        `MCP server closed stdout unexpectedly. stderr=${JSON.stringify(stderrLines.slice(-10))}`
+      );
     }
     return JSON.parse(next.value);
   }
@@ -146,7 +197,11 @@ async function verifyMcpStdio(binary) {
     assert.equal(batchData.aggregate.micro_spot_f1, 1.0);
 
     child.stdin.end();
-    const exitCode = await new Promise((resolve) => child.once("close", resolve));
+    const exitCode = await withTimeout(
+      new Promise((resolve) => child.once("close", resolve)),
+      READ_DEADLINE_MS,
+      "mcp stdio clean exit"
+    );
     assert.equal(exitCode, 0);
 
     return {
@@ -159,9 +214,8 @@ async function verifyMcpStdio(binary) {
     };
   } finally {
     rl.close();
-    if (child.exitCode === null) {
-      child.kill();
-    }
+    errRl.close();
+    await terminateChild(child);
   }
 }
 
@@ -171,26 +225,41 @@ async function verifyA2aHttp(binary) {
     stdio: ["ignore", "ignore", "pipe"],
   });
   const errRl = readline.createInterface({ input: child.stderr, crlfDelay: Infinity });
+  // Hard deadline for every HTTP request so a hung server cannot wedge the client.
+  const signal = AbortSignal.timeout(READ_DEADLINE_MS);
 
   try {
-    const readyLine = await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("Timed out waiting for A2A server")), 5000);
-      errRl.once("line", (line) => {
-        clearTimeout(timer);
-        resolve(line.trim());
-      });
-    });
+    const readyLine = await withTimeout(
+      new Promise((resolve, reject) => {
+        const onLine = (line) => {
+          cleanup();
+          resolve(line.trim());
+        };
+        const onExit = (code, signalName) => {
+          cleanup();
+          reject(new Error(`A2A server exited before readiness (code=${code}, signal=${signalName})`));
+        };
+        const cleanup = () => {
+          errRl.off("line", onLine);
+          child.off("exit", onExit);
+        };
+        errRl.once("line", onLine);
+        child.once("exit", onExit);
+      }),
+      5000,
+      "A2A server readiness"
+    );
     assert.ok(readyLine.startsWith("LISTENING "), `Unexpected readiness line: ${readyLine}`);
     const baseUrl = readyLine.slice("LISTENING ".length).trim();
 
     // 1. GET /health
-    const healthRes = await fetch(`${baseUrl}/health`);
+    const healthRes = await fetch(`${baseUrl}/health`, { signal });
     assert.equal(healthRes.status, 200);
     const health = await healthRes.json();
     assert.equal(health.status, "ok");
 
     // 2. GET /.well-known/agent.json
-    const cardRes = await fetch(`${baseUrl}/.well-known/agent.json`);
+    const cardRes = await fetch(`${baseUrl}/.well-known/agent.json`, { signal });
     assert.equal(cardRes.status, 200);
     const card = await cardRes.json();
     const skillIds = card.skills.map((s) => s.id);
@@ -200,6 +269,7 @@ async function verifyA2aHttp(binary) {
     const taskId = "node-a2a-task-001";
     const sendRes = await fetch(`${baseUrl}/`, {
       method: "POST",
+      signal,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         jsonrpc: "2.0",
@@ -237,6 +307,7 @@ async function verifyA2aHttp(binary) {
     // 4. POST / tasks/get
     const getRes = await fetch(`${baseUrl}/`, {
       method: "POST",
+      signal,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         jsonrpc: "2.0",
@@ -247,12 +318,13 @@ async function verifyA2aHttp(binary) {
     });
     assert.equal(getRes.status, 200);
     const getBody = await getRes.json();
-    const states = getBody.result.history.map((e) => e.state);
+    const states = getBody.result.history.map((e) => e.metadata.state);
     assert.deepEqual(states, ["submitted", "working", "completed"]);
 
     // 5. POST / message/send
     const msgRes = await fetch(`${baseUrl}/`, {
       method: "POST",
+      signal,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         jsonrpc: "2.0",
@@ -291,9 +363,7 @@ async function verifyA2aHttp(binary) {
     };
   } finally {
     errRl.close();
-    if (child.exitCode === null) {
-      child.kill();
-    }
+    await terminateChild(child);
   }
 }
 

@@ -1,10 +1,43 @@
 //! Text normalization and lossless multilingual tokenization.
 //!
-//! Tokens alternate strictly between non-whitespace word chunks (Korean eojeol / English words /
-//! CJK runs) and whitespace runs. Joining all tokens reproduces the input verbatim, allowing
-//! spacing-only edits (such as Korean spacing corrections) to be detected without loss.
+//! [`tokenize`] splits a string into strictly alternating non-whitespace word chunks (Korean
+//! eojeol / English words / CJK runs) and whitespace runs. Concatenating every token reproduces
+//! the input verbatim, so a spacing-only edit (such as a Korean spacing correction
+//! `갈래로나누었다.` -> `갈래로 나누었다.`) remains observable instead of vanishing into token
+//! realignment.
+//!
+//! # What [`normalize`] changes
+//!
+//! [`normalize`] performs exactly three rewrites and nothing else:
+//! 1. strips a leading UTF-8 BOM,
+//! 2. rewrites `\r\n` and lone `\r` to `\n`,
+//! 3. strips **all** trailing `\n` characters (`trim_end_matches('\n')`).
+//!
+//! Inline spaces, tabs, and interior newlines are left untouched.
+//!
+//! # `spacing_only` and the trailing newline
+//!
+//! The diff engine marks a hunk `spacing_only` when its `old` and `new` texts differ but are equal
+//! after [`strip_ws`] removes all Unicode whitespace, i.e. the hunk changes only spacing. Inline
+//! spacing fixes therefore keep the same `spacing_only` verdict whether or not normalization runs:
+//! `normalize` only strips *trailing* newlines, so it cannot turn an inline spacing edit into a
+//! lexical edit or vice versa.
+//!
+//! Both MCP tools and A2A skills diff with `DiffOptions::normalize_input = true` by default. Under
+//! that default the final newline is not observable as an edit: `"line\n"` and `"line"` normalize
+//! to the same text, so adding or removing only the final newline yields zero hunks and
+//! `edit_rate == 0.0` -- no `spacing_only` hunk is reported. This is intentional for
+//! prose/LLM-output comparison, where a terminal newline is formatting noise.
+//!
+//! Callers that need byte-exact trailing-newline sensitivity (e.g. file patching) must set
+//! `DiffOptions::normalize_input = false`. The final `\n` then takes part in the diff as ordinary
+//! whitespace, and a newline-only change is reported as a hunk whose `old`/`new` differ only in
+//! whitespace, hence `spacing_only == true`. This matches the trailing-newline contract documented
+//! in [`crate::core::diff`].
 
 /// Normalizes line endings and UTF-8 BOM without touching inline spaces.
+///
+/// Also strips all trailing `\n` characters (see the module-level trailing newline policy).
 pub fn normalize(s: &str) -> String {
     let s = s.strip_prefix('\u{feff}').unwrap_or(s);
     let s = s.replace("\r\n", "\n").replace('\r', "\n");
@@ -111,6 +144,14 @@ mod tests {
                 assert_ne!(is_space(pair[0]), is_space(pair[1]));
             }
         }
+    }
+
+    #[test]
+    fn trailing_newline_policy_is_explicit_and_normalize_strips_all() {
+        // Default normalization: a single or repeated trailing newline is collapsed away.
+        assert_eq!(normalize("line"), normalize("line\n"));
+        assert_eq!(normalize("line"), normalize("line\n\n\n"));
+        assert_eq!(normalize("line \n"), "line ");
     }
 
     #[test]

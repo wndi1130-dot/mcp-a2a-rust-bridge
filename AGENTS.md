@@ -6,7 +6,7 @@ This repository (`mcp-a2a-rust-bridge`) provides a single-binary Rust bridge exp
 
 1. **Zero `unsafe` code**: `#![forbid(unsafe_code)]` is enforced at both `Cargo.toml` and crate root levels.
 2. **Zero panics on runtime paths**: `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]` is enforced across `src/`. All runtime errors must propagate through `Result<T, BridgeError>`.
-3. **Minimal dependency surface**: Keep `Cargo.toml` restricted to `serde`, `serde_json`, and `similar`. Do not pull in async/HTTP frameworks (`tokio`, `hyper`, `axum`, `reqwest`) unless an ADR in `DECISIONS.md` explicitly supersedes ADR-001.
+3. **Minimal dependency surface**: Keep `Cargo.toml` restricted to `getrandom`, `serde`, `serde_json`, and `similar`. Do not pull in async/HTTP frameworks (`tokio`, `hyper`, `axum`, `reqwest`) unless an ADR in `DECISIONS.md` explicitly supersedes ADR-001.
 4. **Pure core vs. I/O boundary**:
    - `src/core/` (`text.rs`, `diff.rs`, `eval.rs`) must remain pure and deterministic (no filesystem, network, or wall-clock calls).
    - `src/clock.rs` provides the injectable `Clock` trait (`SystemClock` / `FakeClock`).

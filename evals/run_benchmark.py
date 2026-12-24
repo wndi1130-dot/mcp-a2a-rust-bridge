@@ -17,13 +17,88 @@ import difflib
 import json
 import os
 import platform
+import queue
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+
+def read_line_with_timeout(stream: Any, timeout_s: float = 10.0, label: str = "pipe") -> str:
+    """Read one line from a pipe without risking an indefinite hang."""
+    q: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=1)
+
+    def _reader() -> None:
+        try:
+            q.put(("ok", stream.readline()))
+        except BaseException as exc:  # pragma: no cover
+            q.put(("err", exc))
+
+    t = threading.Thread(target=_reader, daemon=True)
+    t.start()
+    try:
+        kind, val = q.get(timeout=timeout_s)
+    except queue.Empty as exc:
+        raise TimeoutError(f"{label}: timed out waiting {timeout_s:.1f}s for pipe line") from exc
+    if kind == "err":
+        raise val
+    return val
+
+
+def drain_stream_async(stream: Any) -> threading.Thread:
+    """Continuously drain remaining pipe output so a long-lived child never blocks on a full buffer."""
+    def _drain() -> None:
+        try:
+            for _ in stream:
+                pass
+        except OSError:
+            pass
+
+    t = threading.Thread(target=_drain, daemon=True)
+    t.start()
+    return t
+
+
+def write_line_with_timeout(stream: Any, payload: str, timeout_s: float = 10.0, label: str = "pipe") -> None:
+    """Write and flush a line on a pipe stream within `timeout_s` or raise TimeoutError."""
+    errors: list[BaseException] = []
+
+    def _writer() -> None:
+        try:
+            stream.write(payload)
+            stream.flush()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    worker = threading.Thread(target=_writer, daemon=True)
+    worker.start()
+    worker.join(timeout=timeout_s)
+    if worker.is_alive():
+        raise TimeoutError(f"Timed out after {timeout_s:.1f}s writing to {label}")
+    if errors:
+        raise errors[0]
+
+
+def terminate_and_reap(proc: subprocess.Popen[str], timeout_s: float = 3.0) -> None:
+    """Terminate a child process and escalate to kill with bounded waits."""
+    if proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=timeout_s)
+        return
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            proc.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"Child process pid={proc.pid} did not exit within {timeout_s:.1f}s after SIGKILL"
+            ) from exc
 
 
 def resolve_binary(explicit: str | None) -> Path:
@@ -57,6 +132,32 @@ def percentile(samples: list[float], p: float) -> float:
 
 # ---- Pure Python stdlib difflib baseline (equivalent word-boundary diff + edit-eval) ----
 
+def _py_glue_left(sp: list[int], base: str, edited: str) -> bool:
+    os_, oe, ns, ne = sp
+    blen, elen = len(base), len(edited)
+    if os_ == 0 or base[os_ - 1].isspace():
+        return False
+    return (
+        (oe > os_ and not base[os_].isspace())
+        or (ne > ns and not edited[ns].isspace())
+        or (oe == os_ and os_ < blen and not base[os_].isspace())
+        or (ne == ns and ns < elen and not edited[ns].isspace())
+    )
+
+
+def _py_glue_right(sp: list[int], base: str, edited: str) -> bool:
+    os_, oe, ns, ne = sp
+    blen = len(base)
+    if oe >= blen or base[oe].isspace():
+        return False
+    return (
+        (oe > os_ and not base[oe - 1].isspace())
+        or (ne > ns and not edited[ne - 1].isspace())
+        or (oe == os_ and os_ > 0 and not base[os_ - 1].isspace())
+        or (ne == ns and ns > 0 and not edited[ns - 1].isspace())
+    )
+
+
 def py_word_boundary_diff(base: str, edited: str) -> list[tuple[int, int, int, int, str, str]]:
     """Pure Python stdlib `difflib.SequenceMatcher` line-anchored char diff expanded to word boundaries."""
     base_lines = base.splitlines(keepends=True)
@@ -86,35 +187,106 @@ def py_word_boundary_diff(base: str, edited: str) -> list[tuple[int, int, int, i
             else:
                 raw_spans.append([os_, oe, ns, ne])
 
-    # Expand to word boundaries symmetrically.
-    blen = len(base)
-    elen = len(edited)
-    expanded: list[list[int]] = []
+    # Fixed-point left/right word-boundary expansion matching Rust `expand_to_words` (P2-02).
+    left: list[list[int]] = []
     for sp in raw_spans:
-        os_, oe, ns, ne = sp
-        while os_ > 0 and not base[os_ - 1].isspace() and (
-            (oe > os_ and not base[os_].isspace())
-            or (ne > ns and not edited[ns].isspace())
-        ):
-            if expanded and os_ == expanded[-1][1]:
-                prev = expanded.pop()
-                os_, ns = prev[0], prev[2]
+        cur = [sp[0], sp[1], sp[2], sp[3]]
+        while _py_glue_left(cur, base, edited):
+            prev_end = left[-1][1] if left else 0
+            if cur[0] > prev_end:
+                cur[0] -= 1
+                cur[2] -= 1
+            elif left:
+                prev = left.pop()
+                cur[0] = prev[0]
+                cur[2] = prev[2]
             else:
-                os_ -= 1
-                ns -= 1
-        while oe < blen and not base[oe].isspace() and (
-            (oe > os_ and not base[oe - 1].isspace())
-            or (ne > ns and not edited[ne - 1].isspace())
-        ):
-            oe += 1
-            ne = min(elen, ne + 1)
-        if expanded and os_ <= expanded[-1][1]:
-            expanded[-1][1] = max(expanded[-1][1], oe)
-            expanded[-1][3] = max(expanded[-1][3], ne)
-        else:
-            expanded.append([os_, oe, ns, ne])
+                break
+        left.append(cur)
+
+    blen = len(base)
+    expanded: list[list[int]] = []
+    idx = 0
+    while idx < len(left):
+        cur = left[idx]
+        idx += 1
+        while True:
+            changed = False
+            while _py_glue_right(cur, base, edited):
+                next_start = left[idx][0] if idx < len(left) else blen
+                if cur[1] < next_start:
+                    cur[1] += 1
+                    cur[3] += 1
+                elif idx < len(left):
+                    nxt = left[idx]
+                    cur[1] = nxt[1]
+                    cur[3] = nxt[3]
+                    idx += 1
+                else:
+                    break
+                changed = True
+            while idx < len(left) and left[idx][0] <= cur[1]:
+                nxt = left[idx]
+                cur[1] = max(cur[1], nxt[1])
+                cur[3] = max(cur[3], nxt[3])
+                idx += 1
+                changed = True
+            if not changed:
+                break
+        expanded.append(cur)
 
     return [(os_, oe, ns, ne, base[os_:oe], edited[ns:ne]) for os_, oe, ns, ne in expanded]
+
+
+def py_apply_hunks(base: str, hunks: list[tuple[int, int, int, int, str, str]]) -> str | None:
+    parts: list[str] = []
+    cur = 0
+    for os_, oe, _ns, _ne, old_txt, new_txt in hunks:
+        if os_ < cur or os_ > oe or oe > len(base) or base[os_:oe] != old_txt:
+            return None
+        parts.append(base[cur:os_])
+        parts.append(new_txt)
+        cur = oe
+    parts.append(base[cur:])
+    return "".join(parts)
+
+
+def py_has_boundary_violations(base: str, edited: str, hunks: list[tuple[int, int, int, int, str, str]]) -> bool:
+    def _left_ok(text: str, s: int) -> bool:
+        return s == 0 or s >= len(text) or text[s - 1].isspace() or text[s].isspace()
+
+    def _right_ok(text: str, e: int) -> bool:
+        return e == 0 or e >= len(text) or text[e].isspace() or text[e - 1].isspace()
+
+    for os_, oe, ns, ne, _old_txt, _new_txt in hunks:
+        if not (
+            0 <= os_ <= oe <= len(base)
+            and 0 <= ns <= ne <= len(edited)
+            and _left_ok(base, os_)
+            and _right_ok(base, oe)
+            and _left_ok(edited, ns)
+            and _right_ok(edited, ne)
+        ):
+            return True
+    return False
+
+
+def verify_python_baseline_accuracy(corpus: list[dict[str, Any]]) -> None:
+    """Fail closed if Python diff fails lossless roundtrip or splits a word boundary (`P2-02`)."""
+    cases: list[tuple[str, str, str]] = [("edge-aa", "aa", "ba a")]
+    for entry in corpus:
+        cases.append((f"{entry['tier']}-ref", entry["draft"], entry["reference"]))
+        cases.append((f"{entry['tier']}-cand", entry["draft"], entry["candidate"]))
+    for label, src, dst in cases:
+        hunks = py_word_boundary_diff(src, dst)
+        rebuilt = py_apply_hunks(src, hunks)
+        if rebuilt != dst:
+            raise RuntimeError(
+                f"Python baseline diff failed roundtrip on {label}: "
+                f"expected len={len(dst)}, got {None if rebuilt is None else len(rebuilt)}"
+            )
+        if py_has_boundary_violations(src, dst, hunks):
+            raise RuntimeError(f"Python baseline diff split a word boundary on {label}")
 
 
 def py_spans_overlap(a0: int, a1: int, b0: int, b1: int) -> bool:
@@ -216,6 +388,7 @@ def benchmark_rust_core(binary: Path, corpus_path: Path, iterations: int) -> dic
         [str(binary), "bench", "--corpus", str(corpus_path), "--iterations", str(iterations), "--json"],
         text=True,
         encoding="utf-8",
+        timeout=60,
     )
     return json.loads(out)
 
@@ -225,7 +398,7 @@ def benchmark_mcp_stdio(binary: Path, sample: dict[str, Any], calls: int) -> dic
         [str(binary), "mcp"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
         text=True,
         encoding="utf-8",
     )
@@ -233,9 +406,16 @@ def benchmark_mcp_stdio(binary: Path, sample: dict[str, Any], calls: int) -> dic
         assert proc.stdin is not None and proc.stdout is not None
 
         def rpc(obj: dict[str, Any]) -> dict[str, Any]:
-            proc.stdin.write(json.dumps(obj, ensure_ascii=False) + "\n")
-            proc.stdin.flush()
-            return json.loads(proc.stdout.readline())
+            write_line_with_timeout(
+                proc.stdin,
+                json.dumps(obj, ensure_ascii=False) + "\n",
+                timeout_s=10.0,
+                label="mcp stdin",
+            )
+            raw = read_line_with_timeout(proc.stdout, timeout_s=10.0, label="mcp stdout")
+            if not raw:
+                raise EOFError("mcp stdio child closed stdout before responding")
+            return json.loads(raw)
 
         rpc(
             {
@@ -245,8 +425,12 @@ def benchmark_mcp_stdio(binary: Path, sample: dict[str, Any], calls: int) -> dic
                 "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "bench", "version": "1"}},
             }
         )
-        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
-        proc.stdin.flush()
+        write_line_with_timeout(
+            proc.stdin,
+            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n",
+            timeout_s=10.0,
+            label="mcp stdin initialized",
+        )
 
         # Warmup
         for i in range(10):
@@ -291,7 +475,9 @@ def benchmark_mcp_stdio(binary: Path, sample: dict[str, Any], calls: int) -> dic
         total_ms = (time.perf_counter() - t_all) * 1000.0
 
         proc.stdin.close()
-        proc.wait(timeout=5)
+        rc = proc.wait(timeout=5)
+        if rc != 0:
+            raise RuntimeError(f"mcp stdio benchmark process exited with non-zero status {rc}")
         return {
             "transport": "mcp_stdio_ndjson",
             "tool": "evaluate_edit",
@@ -304,9 +490,7 @@ def benchmark_mcp_stdio(binary: Path, sample: dict[str, Any], calls: int) -> dic
             "p95_ms": round(percentile(lat_ms, 0.95), 3),
         }
     finally:
-        if proc.poll() is None:
-            proc.terminate()
-            proc.wait(timeout=3)
+        terminate_and_reap(proc)
 
 
 def benchmark_a2a_http(binary: Path, sample: dict[str, Any], calls: int) -> dict[str, Any]:
@@ -320,9 +504,10 @@ def benchmark_a2a_http(binary: Path, sample: dict[str, Any], calls: int) -> dict
     )
     try:
         assert proc.stderr is not None
-        ready = proc.stderr.readline().strip()
+        ready = read_line_with_timeout(proc.stderr, timeout_s=10.0, label="a2a startup").strip()
         assert ready.startswith("LISTENING "), ready
         base_url = ready.removeprefix("LISTENING ").strip()
+        drain_stream_async(proc.stderr)
 
         def post_rpc(payload: dict[str, Any]) -> dict[str, Any]:
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -409,12 +594,7 @@ def benchmark_a2a_http(binary: Path, sample: dict[str, Any], calls: int) -> dict
             "p95_ms": round(percentile(lat_ms, 0.95), 3),
         }
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+        terminate_and_reap(proc)
 
 
 def render_markdown_report(results: dict[str, Any]) -> str:
@@ -501,10 +681,11 @@ def main() -> int:
 
     rustc_ver = "unknown"
     try:
-        rustc_ver = subprocess.check_output(["rustc", "--version"], text=True).strip()
-    except OSError:
+        rustc_ver = subprocess.check_output(["rustc", "--version"], text=True, timeout=5).strip()
+    except (OSError, subprocess.TimeoutExpired):
         pass
 
+    verify_python_baseline_accuracy(corpus)
     rust_report = benchmark_rust_core(binary, corpus_path, args.iterations)
     py_tiers = benchmark_python_baseline(corpus, args.iterations)
 

@@ -95,7 +95,7 @@ node clients/node/demo_client.mjs
 ## 엔지니어링 품질 기준 및 문서
 
 - 전체 크레이트 `#![forbid(unsafe_code)]`, 런타임·라이브러리 경로 `unwrap`/`expect`/`panic` 컴파일 타임 차단(`#![deny(...)]`).
-- Rust 단위 시험 88건 + 실 프로세스·동시성 통합 시험 11건 = **총 99건 통과**, GitHub Actions(Ubuntu + Windows)에서 Python/Node 실제 E2E까지 자동 검증.
+- Rust 단위 시험 90건 + 실 프로세스·동시성 통합 시험 11건 = **총 101건 통과**, GitHub Actions(Ubuntu + Windows)에서 Python/Node 실제 E2E까지 자동 검증.
 - [`docs/STATE_MACHINE_AUDIT.md`](docs/STATE_MACHINE_AUDIT.md): 7칸 상태 기계 검수표.
 - [`DECISIONS.md`](DECISIONS.md): 주요 아키텍처 의사결정 기록(ADR).
 - [`AGENTS.md`](AGENTS.md): 코딩 에이전트용 불변조건·모듈 맵.

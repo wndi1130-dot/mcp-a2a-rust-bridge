@@ -151,7 +151,7 @@ python evals/run_benchmark.py --iterations 300 --protocol-calls 100
 ## Engineering Guarantees & Documentation
 
 - `#![forbid(unsafe_code)]` and `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]` on all library and runtime code.
-- **99 automated Rust tests** (88 unit tests + 11 live child-process/concurrency integration tests) plus Python & Node E2E suites running in GitHub Actions on both Ubuntu and Windows.
+- **101 automated Rust tests** (90 unit tests + 11 live child-process/concurrency integration tests) plus Python & Node E2E suites running in GitHub Actions on both Ubuntu and Windows.
 - [`docs/STATE_MACHINE_AUDIT.md`](docs/STATE_MACHINE_AUDIT.md): Complete 7-column audit of all stateful, timed, concurrent, and subprocess flows.
 - [`DECISIONS.md`](DECISIONS.md): Architecture Decision Records (ADRs).
 - [`AGENTS.md`](AGENTS.md): Invariants and module map for coding agents.

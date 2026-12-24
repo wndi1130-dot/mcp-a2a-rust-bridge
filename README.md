@@ -107,6 +107,8 @@ curl -s http://127.0.0.1:8787/ \
   }' | jq .
 ```
 
+Each task `id` is accepted once: sending the same command again returns `-32602 duplicate task id: eval-001`. Change the `id`, or leave it out and the server assigns one.
+
 ### 4. Run Cross-Language E2E Verification Clients
 
 ```bash

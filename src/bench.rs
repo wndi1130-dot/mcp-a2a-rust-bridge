@@ -1,12 +1,16 @@
 //! Built-in Rust core micro-benchmark runner (`mcp-a2a-bridge bench`).
 
 use std::hint::black_box;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
 use crate::core::{diff_words, evaluate_edit, DiffOptions};
 use crate::error::BridgeError;
+
+/// Hard ceiling on `--iterations` to prevent unbounded sample allocation and runaway runtime.
+pub const MAX_BENCH_ITERATIONS: usize = 1_000_000;
 
 /// One tier entry in the multilingual benchmark corpus (`evals/corpus.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,20 +94,41 @@ fn build_long_text(template: &str, repeats: usize) -> String {
 }
 
 /// Runs warmup and timed iterations over `corpus` and returns latency/throughput metrics.
+///
+/// `iterations` must be in `1..=MAX_BENCH_ITERATIONS`; larger values return a clean
+/// [`BridgeError::InvalidInput`] instead of attempting a multi-gigabyte `Vec::with_capacity`.
 pub fn run_core_benchmark(
     corpus: &[CorpusEntry],
     iterations: usize,
+) -> Result<CoreBenchReport, BridgeError> {
+    run_core_benchmark_with_cancel(corpus, iterations, None)
+}
+
+/// Cancellation-aware variant of [`run_core_benchmark`].
+///
+/// The cooperative flag is polled every 64 iterations; setting it aborts with
+/// [`BridgeError::Canceled`].
+pub fn run_core_benchmark_with_cancel(
+    corpus: &[CorpusEntry],
+    iterations: usize,
+    cancel: Option<&AtomicBool>,
 ) -> Result<CoreBenchReport, BridgeError> {
     if iterations == 0 {
         return Err(BridgeError::InvalidInput(
             "iterations must be >= 1".to_string(),
         ));
     }
+    if iterations > MAX_BENCH_ITERATIONS {
+        return Err(BridgeError::InvalidInput(format!(
+            "iterations must be <= {MAX_BENCH_ITERATIONS}, got {iterations}"
+        )));
+    }
     let opt = DiffOptions::default();
     let warmup = iterations.min(10);
     let mut tiers = Vec::with_capacity(corpus.len());
 
     for entry in corpus {
+        check_bench_cancel(cancel)?;
         for _ in 0..warmup {
             let _ = black_box(diff_words(
                 black_box(&entry.draft),
@@ -121,7 +146,10 @@ pub fn run_core_benchmark(
         let mut diff_samples_us = Vec::with_capacity(iterations);
         let mut all_rt_ok = true;
         let diff_start = Instant::now();
-        for _ in 0..iterations {
+        for i in 0..iterations {
+            if i % 64 == 0 {
+                check_bench_cancel(cancel)?;
+            }
             let t0 = Instant::now();
             let res = black_box(diff_words(
                 black_box(&entry.draft),
@@ -137,7 +165,10 @@ pub fn run_core_benchmark(
 
         let mut eval_samples_us = Vec::with_capacity(iterations);
         let eval_start = Instant::now();
-        for _ in 0..iterations {
+        for i in 0..iterations {
+            if i % 64 == 0 {
+                check_bench_cancel(cancel)?;
+            }
             let t0 = Instant::now();
             let res = black_box(evaluate_edit(
                 black_box(&entry.draft),
@@ -180,6 +211,16 @@ pub fn run_core_benchmark(
     })
 }
 
+fn check_bench_cancel(cancel: Option<&AtomicBool>) -> Result<(), BridgeError> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        Err(BridgeError::Canceled(
+            "benchmark canceled cooperatively".to_string(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 fn percentile(samples: &mut [f64], p: f64) -> f64 {
     if samples.is_empty() {
         return 0.0;
@@ -195,4 +236,40 @@ fn round2(v: f64) -> f64 {
 
 fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_zero_and_excessive_iterations_cleanly() {
+        let corpus = default_corpus();
+        let err = run_core_benchmark(&corpus, 0).unwrap_err();
+        assert!(matches!(err, BridgeError::InvalidInput(_)));
+
+        // Must return cleanly instead of attempting a huge `Vec::with_capacity`.
+        let err = run_core_benchmark(&corpus, MAX_BENCH_ITERATIONS + 1).unwrap_err();
+        assert!(matches!(err, BridgeError::InvalidInput(_)));
+        let msg = err.to_string();
+        assert!(msg.contains(&MAX_BENCH_ITERATIONS.to_string()), "{msg}");
+    }
+
+    #[test]
+    fn small_run_produces_roundtripping_tiers() {
+        let corpus = default_corpus();
+        let report = run_core_benchmark(&corpus, 3).expect("bench runs");
+        assert_eq!(report.iterations, 3);
+        assert_eq!(report.tiers.len(), 3);
+        assert!(report.tiers.iter().all(|t| t.roundtrip_ok));
+    }
+
+    #[test]
+    fn cooperative_cancel_aborts_benchmark() {
+        let corpus = default_corpus();
+        let flag = AtomicBool::new(true);
+        let err = run_core_benchmark_with_cancel(&corpus, 10, Some(&flag)).unwrap_err();
+        assert!(matches!(err, BridgeError::Canceled(_)));
+    }
 }

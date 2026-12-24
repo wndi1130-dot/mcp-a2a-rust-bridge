@@ -9,13 +9,91 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import queue
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
+
+# Hard deadline (seconds) for any single blocking read from a subprocess pipe.
+READ_DEADLINE_SECS = 10.0
+
+
+class _LineReader:
+    """Reads newline-delimited lines from a pipe on a daemon thread.
+
+    This gives every read a deadline (``readline`` on a pipe has none) and keeps the pipe
+    drained so a chatty child can never block on a full stderr/stdout buffer.
+    """
+
+    def __init__(self, pipe: Any, name: str) -> None:
+        self._queue: queue.Queue[str | None] = queue.Queue()
+        self._lines: list[str] = []
+        self._thread = threading.Thread(target=self._pump, args=(pipe,), name=name, daemon=True)
+        self._thread.start()
+
+    def _pump(self, pipe: Any) -> None:
+        try:
+            for line in pipe:
+                self._queue.put(line)
+        finally:
+            self._queue.put(None)
+
+    def readline(self, deadline: float = READ_DEADLINE_SECS) -> str:
+        try:
+            line = self._queue.get(timeout=deadline)
+        except queue.Empty as exc:
+            raise TimeoutError(f"{self._thread.name} read exceeded {deadline}s") from exc
+        if line is None:
+            return ""
+        self._lines.append(line)
+        return line
+
+    def tail(self, limit: int = 20) -> str:
+        return "".join(self._lines[-limit:])
+
+
+def terminate_process(proc: subprocess.Popen[Any], grace: float = 3.0) -> None:
+    """Terminate (escalating to kill) a child process and always reap it."""
+    if proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"Failed to reap child process pid={proc.pid} within {grace}s after kill"
+            ) from exc
+
+
+def _write_line_bounded(stream: Any, payload_line: str, deadline: float | None = None) -> None:
+    effective_deadline = READ_DEADLINE_SECS if deadline is None else deadline
+    done = threading.Event()
+    err_box: list[BaseException] = []
+
+    def _writer() -> None:
+        try:
+            stream.write(payload_line)
+            stream.flush()
+        except BaseException as exc:
+            err_box.append(exc)
+        finally:
+            done.set()
+
+    writer = threading.Thread(target=_writer, daemon=True)
+    writer.start()
+    if not done.wait(timeout=effective_deadline):
+        raise TimeoutError(f"MCP stdin write/flush exceeded {effective_deadline}s")
+    if err_box:
+        raise err_box[0]
 
 
 def resolve_binary(explicit: str | None) -> Path:
@@ -44,14 +122,33 @@ def resolve_binary(explicit: str | None) -> Path:
     )
 
 
-def send_mcp_request(proc: subprocess.Popen[str], payload: dict[str, Any]) -> dict[str, Any]:
-    assert proc.stdin is not None and proc.stdout is not None
-    proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
-    proc.stdin.flush()
-    line = proc.stdout.readline()
+def send_mcp_notification(
+    proc: subprocess.Popen[str],
+    payload: dict[str, Any],
+    deadline: float | None = None,
+) -> None:
+    assert proc.stdin is not None
+    _write_line_bounded(
+        proc.stdin,
+        json.dumps(payload, ensure_ascii=False) + "\n",
+        deadline=deadline,
+    )
+
+
+def send_mcp_request(
+    proc: subprocess.Popen[str],
+    reader: _LineReader,
+    stderr_reader: _LineReader,
+    payload: dict[str, Any],
+    deadline: float | None = None,
+) -> dict[str, Any]:
+    send_mcp_notification(proc, payload, deadline=deadline)
+    line = reader.readline()
     if not line:
-        stderr_tail = proc.stderr.read() if proc.stderr else ""
-        raise RuntimeError(f"MCP server closed stdout unexpectedly. stderr={stderr_tail!r}")
+        raise RuntimeError(
+            "MCP server closed stdout unexpectedly. "
+            f"stderr={stderr_reader.tail()!r}"
+        )
     return json.loads(line)
 
 
@@ -65,10 +162,15 @@ def verify_mcp_stdio(binary: Path) -> dict[str, Any]:
         text=True,
         encoding="utf-8",
     )
+    assert proc.stdout is not None and proc.stderr is not None
+    reader = _LineReader(proc.stdout, "mcp-stdout")
+    stderr_reader = _LineReader(proc.stderr, "mcp-stderr")
     try:
         # 1. initialize
         init_resp = send_mcp_request(
             proc,
+            reader,
+            stderr_reader,
             {
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -83,24 +185,29 @@ def verify_mcp_stdio(binary: Path) -> dict[str, Any]:
         assert init_resp["result"]["serverInfo"]["name"] == "mcp-a2a-bridge"
 
         # 2. notifications/initialized (no response expected)
-        assert proc.stdin is not None
-        proc.stdin.write(
-            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n"
+        send_mcp_notification(
+            proc,
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
         )
-        proc.stdin.flush()
 
         # 3. ping
-        ping_resp = send_mcp_request(proc, {"jsonrpc": "2.0", "id": 2, "method": "ping"})
+        ping_resp = send_mcp_request(
+            proc, reader, stderr_reader, {"jsonrpc": "2.0", "id": 2, "method": "ping"}
+        )
         assert ping_resp["result"] == {}
 
         # 4. tools/list
-        list_resp = send_mcp_request(proc, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
+        list_resp = send_mcp_request(
+            proc, reader, stderr_reader, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"}
+        )
         tool_names = [t["name"] for t in list_resp["result"]["tools"]]
         assert tool_names == ["diff_words", "evaluate_edit", "batch_benchmark"], tool_names
 
         # 5. tools/call -> diff_words
         diff_resp = send_mcp_request(
             proc,
+            reader,
+            stderr_reader,
             {
                 "jsonrpc": "2.0",
                 "id": 4,
@@ -122,6 +229,8 @@ def verify_mcp_stdio(binary: Path) -> dict[str, Any]:
         # 6. tools/call -> evaluate_edit
         eval_resp = send_mcp_request(
             proc,
+            reader,
+            stderr_reader,
             {
                 "jsonrpc": "2.0",
                 "id": 5,
@@ -143,6 +252,8 @@ def verify_mcp_stdio(binary: Path) -> dict[str, Any]:
         # 7. tools/call -> batch_benchmark
         batch_resp = send_mcp_request(
             proc,
+            reader,
+            stderr_reader,
             {
                 "jsonrpc": "2.0",
                 "id": 6,
@@ -186,13 +297,8 @@ def verify_mcp_stdio(binary: Path) -> dict[str, Any]:
             "elapsed_ms": elapsed_ms,
         }
     finally:
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+        # Always terminate + reap, even on assertion failures, so no child outlives the client.
+        terminate_process(proc)
 
 
 def http_json(url: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -223,9 +329,14 @@ def verify_a2a_http(binary: Path) -> dict[str, Any]:
     )
     try:
         assert proc.stderr is not None
-        ready = proc.stderr.readline().strip()
+        # Drain stderr on a thread so the readiness line and any later diagnostics are captured
+        # without ever blocking the child on a full pipe.
+        stderr_reader = _LineReader(proc.stderr, "a2a-stderr")
+        ready = stderr_reader.readline().strip()
         if not ready.startswith("LISTENING "):
-            raise RuntimeError(f"Unexpected A2A readiness line: {ready!r}")
+            raise RuntimeError(
+                f"Unexpected A2A readiness line: {ready!r} (stderr={stderr_reader.tail()!r})"
+            )
         base_url = ready.removeprefix("LISTENING ").strip()
 
         # 1. GET /health
@@ -286,7 +397,7 @@ def verify_a2a_http(binary: Path) -> dict[str, Any]:
         )
         fetched = get_resp["result"]
         assert fetched["status"]["state"] == "completed"
-        states = [ev["state"] for ev in fetched["history"]]
+        states = [ev["metadata"]["state"] for ev in fetched["history"]]
         assert states == ["submitted", "working", "completed"], states
 
         # 5. POST / message/send compatibility check
@@ -327,12 +438,7 @@ def verify_a2a_http(binary: Path) -> dict[str, Any]:
             "elapsed_ms": elapsed_ms,
         }
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+        terminate_process(proc)
 
 
 def main() -> int:

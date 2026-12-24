@@ -85,10 +85,27 @@ fn run_mcp(mut args: impl Iterator<Item = String>) -> Result<(), BridgeError> {
 
 fn run_a2a(mut args: impl Iterator<Item = String>) -> Result<(), BridgeError> {
     let mut cfg = A2aConfig::default();
+    let mut allow_nonlocal = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--bind" => {
                 cfg.bind_addr = next_value(&mut args, "--bind")?;
+            }
+            "--auth-token" => {
+                let token = next_value(&mut args, "--auth-token")?;
+                if token.trim().is_empty() {
+                    return Err(BridgeError::InvalidInput(
+                        "--auth-token must not be empty".to_string(),
+                    ));
+                }
+                cfg.auth_token = Some(token);
+            }
+            "--allow-nonlocal" => {
+                allow_nonlocal = true;
+            }
+            "--allow-host" => {
+                cfg.allowed_hosts
+                    .push(next_value(&mut args, "--allow-host")?);
             }
             "--public-url" => {
                 cfg.public_url = Some(next_value(&mut args, "--public-url")?);
@@ -102,6 +119,7 @@ fn run_a2a(mut args: impl Iterator<Item = String>) -> Result<(), BridgeError> {
                 let ms = parse_u64(&raw, "--timeout-ms")?;
                 cfg.read_timeout = Duration::from_millis(ms);
                 cfg.write_timeout = Duration::from_millis(ms);
+                cfg.request_timeout = Duration::from_millis(ms);
             }
             "--max-body-bytes" => {
                 let raw = next_value(&mut args, "--max-body-bytes")?;
@@ -120,7 +138,8 @@ fn run_a2a(mut args: impl Iterator<Item = String>) -> Result<(), BridgeError> {
                 println!(
                     "Usage: mcp-a2a-bridge a2a [--bind 127.0.0.1:8787] [--public-url URL] \
                      [--max-tasks 1024] [--timeout-ms 5000] [--max-body-bytes 2097152] \
-                     [--max-connections 32] [--idle-timeout-secs SECS]"
+                     [--max-connections 32] [--idle-timeout-secs SECS] \
+                     [--auth-token TOKEN] [--allow-nonlocal] [--allow-host HOST]"
                 );
                 return Ok(());
             }
@@ -131,6 +150,25 @@ fn run_a2a(mut args: impl Iterator<Item = String>) -> Result<(), BridgeError> {
             }
         }
     }
+
+    // P1-03: a non-loopback bind exposes the server to the network and MUST be an explicit,
+    // authenticated opt-in.
+    if !is_loopback_bind(&cfg.bind_addr) {
+        if !allow_nonlocal {
+            return Err(BridgeError::InvalidInput(format!(
+                "refusing to bind non-loopback address '{}' without --allow-nonlocal",
+                cfg.bind_addr
+            )));
+        }
+        if cfg.auth_token.is_none() {
+            return Err(BridgeError::InvalidInput(
+                "non-loopback --bind requires --auth-token to be configured".to_string(),
+            ));
+        }
+    }
+    // P1-03: the same guard is enforced inside `A2aServer::start`; carry the explicit CLI opt-in
+    // into the config so the library-level policy is satisfied only by an intentional request.
+    cfg.allow_non_loopback = allow_nonlocal;
 
     let handle = A2aServer::start(cfg, Arc::new(SystemClock))?;
     // Machine-readable readiness line on stderr so callers using `--bind 127.0.0.1:0`
@@ -205,6 +243,37 @@ fn run_bench(mut args: impl Iterator<Item = String>) -> Result<(), BridgeError> 
     Ok(())
 }
 
+/// True when `bind_addr` names a loopback-only address (`127.0.0.0/8`, `::1`, `localhost`).
+///
+/// A bare port (`:8787`) binds all interfaces and is therefore *not* loopback.
+fn is_loopback_bind(bind_addr: &str) -> bool {
+    let addr = bind_addr.trim();
+    if let Ok(socket) = addr.parse::<std::net::SocketAddr>() {
+        return socket.ip().is_loopback();
+    }
+    let host = if let Some(rest) = addr.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((inner, _)) => inner,
+            None => return false,
+        }
+    } else {
+        match addr.rsplit_once(':') {
+            Some((h, _)) => h,
+            None => addr,
+        }
+    };
+    let host = host.trim();
+    if host.is_empty() {
+        return false;
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
 fn next_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, BridgeError> {
     args.next()
         .ok_or_else(|| BridgeError::InvalidInput(format!("missing value for {flag}")))
@@ -225,7 +294,7 @@ fn print_usage() {
         "mcp-a2a-bridge {} — Dual-protocol Rust bridge (MCP stdio + Google A2A HTTP)\n\n\
          USAGE:\n\
            mcp-a2a-bridge mcp [--max-message-bytes BYTES]\n\
-           mcp-a2a-bridge a2a [--bind 127.0.0.1:8787] [--public-url URL] [--max-tasks 1024] [--timeout-ms 5000] [--idle-timeout-secs SECS]\n\
+           mcp-a2a-bridge a2a [--bind 127.0.0.1:8787] [--public-url URL] [--max-tasks 1024] [--timeout-ms 5000] [--idle-timeout-secs SECS] [--auth-token TOKEN] [--allow-nonlocal] [--allow-host HOST]\n\
            mcp-a2a-bridge bench [--corpus PATH] [--iterations 200] [--json]\n",
         env!("CARGO_PKG_VERSION")
     );

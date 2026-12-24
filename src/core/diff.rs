@@ -10,16 +10,234 @@
 //! Guarantees verified by invariants and tests:
 //! - Lossless roundtrip: `apply_hunks(base, &hunks) == Some(edited)`.
 //! - Zero mid-word cuts: `boundary_violations(base, edited, &hunks)` is always empty.
+//!
+//! # Trailing newline handling
+//!
+//! With the default `DiffOptions::normalize_input = true`, [`crate::core::text::normalize`] strips
+//! every trailing `\n` from both inputs. A file ending `"line\n"` and one ending `"line"` are
+//! therefore treated as identical and produce zero hunks; no trailing-newline-only edit is
+//! reported. Callers that need byte-exact sensitivity to the final newline must pass
+//! `normalize_input = false`, in which case the trailing `\n` is preserved and surfaced as an
+//! explicit hunk. Adding or removing only the final newline changes nothing but whitespace, so
+//! that hunk is reported with `spacing_only == true` -- exactly like any other edit whose `old`
+//! and `new` differ solely in whitespace. Normalization (P2-10) strips any leading UTF-8 BOM,
+//! normalizes `\r\n`/`\r` to `\n`, and strips trailing `\n` without modifying inline whitespace, so
+//! an inline spacing fix preserves its `spacing_only` verdict across `normalize_input` modes.
+//!
+//! # Bounded work
+//!
+//! At most [`MAX_HUNKS`] hunks are returned. When a pathological input would exceed that cap,
+//! consecutive word-aligned spans are coalesced (never split), so the roundtrip guarantee is
+//! preserved while the output stays bounded. `old_sentence` / `new_sentence` are truncated at a
+//! Unicode scalar boundary to [`MAX_SENTENCE_CHARS`].
+//!
+//! Every loop that can grow with input size polls a [`RunLimits`] budget (wall-clock [`Deadline`]
+//! plus a cooperative [`CancelToken`]) at least every [`CHECKPOINT_INTERVAL`] iterations. The
+//! Patience/Myers recursion is additionally given the deadline through
+//! `similar::capture_diff_slices_deadline`, so a pathological sequence diff aborts inside the
+//! algorithm instead of running to completion. Passing [`RunLimits::none`] keeps the classic
+//! fully deterministic behavior.
 
+use std::fmt;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use similar::{capture_diff_slices, Algorithm, DiffOp, DiffTag};
+use similar::{capture_diff_slices_deadline, Algorithm, DiffOp, DiffTag};
 
 use crate::core::text::{
     chars_nospace, ends_sentence, is_para_break, is_word, normalize, strip_ws, tokenize, CLOSERS,
     TERMINATORS,
 };
+use crate::error::BridgeError;
+
+/// Maximum number of edit hunks produced by a single diff (bounded output memory).
+pub const MAX_HUNKS: usize = 4096;
+/// Maximum number of Unicode scalar values retained in `old_sentence` / `new_sentence`.
+pub const MAX_SENTENCE_CHARS: usize = 1024;
+/// Maximum number of Unicode scalar values retained in Markdown section headings.
+pub const MAX_HEADING_CHARS: usize = 256;
+/// Poll interval (in loop iterations) for the cooperative cancel/deadline budget inside core
+/// algorithms. Keeps checks cheap on hot loops while bounding worst-case response latency.
+pub const CHECKPOINT_INTERVAL: usize = 64;
+
+/// Borrowed handle to a shared cooperative cancellation flag.
+///
+/// This is the same `&AtomicBool` mechanism A2A task cancellation uses, given a name and the
+/// [`Deadline`] companion so core algorithms can accept one uniform budget object.
+#[derive(Debug, Clone, Copy)]
+pub struct CancelToken<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl<'a> CancelToken<'a> {
+    /// Wraps a shared atomic cancellation flag.
+    pub fn new(flag: &'a AtomicBool) -> Self {
+        Self { flag }
+    }
+
+    /// Wraps an optional flag, collapsing `None` to "no token" so callers can forward options
+    /// without branching.
+    pub fn from_opt(flag: Option<&'a AtomicBool>) -> Option<Self> {
+        flag.map(Self::new)
+    }
+
+    /// Returns `true` once cancellation has been requested.
+    pub fn is_canceled(self) -> bool {
+        self.flag.load(Ordering::Relaxed)
+    }
+}
+
+/// Absolute wall-clock instant after which bounded work must stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Deadline {
+    at: Instant,
+}
+
+impl Deadline {
+    /// Creates a deadline at `at`.
+    pub fn at(at: Instant) -> Self {
+        Self { at }
+    }
+
+    /// Creates a deadline `budget` from now, failing closed as immediately expired if
+    /// `Instant::now() + budget` overflows.
+    pub fn after(budget: Duration) -> Self {
+        // Fail closed: an overflowing budget expires immediately rather than panicking or granting unbounded time.
+        match Instant::now().checked_add(budget) {
+            Some(at) => Self { at },
+            None => Self { at: Instant::now() },
+        }
+    }
+
+    /// Returns the time left until the deadline, or `None` once it has elapsed.
+    pub fn remaining(self) -> Option<Duration> {
+        let left = self.at.saturating_duration_since(Instant::now());
+        (!left.is_zero()).then_some(left)
+    }
+
+    /// Returns `true` once the deadline has elapsed.
+    pub fn is_expired(self) -> bool {
+        self.remaining().is_none()
+    }
+
+    /// The raw instant this deadline resolves to.
+    pub fn instant(self) -> Instant {
+        self.at
+    }
+}
+
+/// Combined execution budget: wall-clock [`Deadline`] plus a cooperative [`CancelToken`].
+///
+/// Both components are optional. `RunLimits::none()` is a budget that never trips, preserving the
+/// classic deterministic behavior for pure callers and unit tests.
+#[derive(Clone, Copy, Default)]
+pub struct RunLimits<'a> {
+    deadline: Option<Deadline>,
+    cancel: Option<CancelToken<'a>>,
+    secondary_cancel: Option<CancelToken<'a>>,
+    on_batch_sample: Option<&'a (dyn Fn(usize) + Send + Sync)>,
+}
+
+impl fmt::Debug for RunLimits<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RunLimits")
+            .field("deadline", &self.deadline)
+            .field("cancel", &self.cancel)
+            .field("secondary_cancel", &self.secondary_cancel)
+            .field("has_batch_hook", &self.on_batch_sample.is_some())
+            .finish()
+    }
+}
+
+impl<'a> RunLimits<'a> {
+    /// A budget that can never expire and never cancels.
+    pub fn none() -> Self {
+        Self {
+            deadline: None,
+            cancel: None,
+            secondary_cancel: None,
+            on_batch_sample: None,
+        }
+    }
+
+    /// Attaches a deadline (chainable).
+    pub fn with_deadline(mut self, deadline: Option<Deadline>) -> Self {
+        self.deadline = deadline;
+        self
+    }
+
+    /// Attaches a cancellation token (chainable).
+    pub fn with_cancel(mut self, cancel: Option<CancelToken<'a>>) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    /// Attaches an additional cancellation token (e.g. server shutdown) checked alongside `cancel`.
+    pub fn with_secondary_cancel(mut self, cancel: Option<CancelToken<'a>>) -> Self {
+        self.secondary_cancel = cancel;
+        self
+    }
+
+    /// Attaches an optional per-sample completion hook invoked by `batch_benchmark_with_limits`.
+    #[doc(hidden)]
+    pub fn with_batch_hook(mut self, hook: Option<&'a (dyn Fn(usize) + Send + Sync)>) -> Self {
+        self.on_batch_sample = hook;
+        self
+    }
+
+    /// Invokes the per-sample progress hook when attached (no-op otherwise).
+    pub(crate) fn notify_batch_sample(&self, processed: usize) {
+        if let Some(cb) = self.on_batch_sample {
+            cb(processed);
+        }
+    }
+
+    /// Builds a budget from the two optional components.
+    pub fn new(deadline: Option<Deadline>, cancel: Option<CancelToken<'a>>) -> Self {
+        Self {
+            deadline,
+            cancel,
+            secondary_cancel: None,
+            on_batch_sample: None,
+        }
+    }
+
+    /// Returns `true` when cancellation has been requested.
+    pub fn is_canceled(&self) -> bool {
+        self.cancel.is_some_and(CancelToken::is_canceled)
+            || self.secondary_cancel.is_some_and(CancelToken::is_canceled)
+    }
+
+    /// Returns `true` once the deadline has elapsed.
+    pub fn is_expired(&self) -> bool {
+        self.deadline.is_some_and(Deadline::is_expired)
+    }
+
+    /// Returns `true` when either cancellation or the deadline has tripped.
+    pub fn should_stop(&self) -> bool {
+        self.is_canceled() || self.is_expired()
+    }
+
+    /// Fails with [`BridgeError::Canceled`] / [`BridgeError::Timeout`] when the budget has tripped.
+    pub fn check(&self) -> Result<(), BridgeError> {
+        if self.is_canceled() {
+            return Err(BridgeError::Canceled("task execution canceled".to_string()));
+        }
+        if self.is_expired() {
+            return Err(BridgeError::Timeout(
+                "diff/eval deadline exceeded".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Deadline for `similar`'s own recursive algorithms (`None` when unbounded).
+    pub fn similar_deadline(&self) -> Option<Instant> {
+        self.deadline.map(Deadline::instant)
+    }
+}
 
 /// Structural edit operation type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,8 +371,60 @@ struct Span {
     ne: usize,
 }
 
+/// Maximum serialized byte size of a single tool result (bounded response memory).
+pub const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Serializes `value` and rejects it when the encoded form exceeds [`MAX_RESULT_BYTES`].
+pub(crate) fn check_result_bytes<T: Serialize>(value: &T) -> Result<(), BridgeError> {
+    let encoded = serde_json::to_vec(value).map_err(BridgeError::from)?;
+    if encoded.len() > MAX_RESULT_BYTES {
+        return Err(BridgeError::PayloadTooLarge {
+            limit: MAX_RESULT_BYTES,
+            actual: encoded.len(),
+        });
+    }
+    Ok(())
+}
+
 /// Computes a multilingual word-boundary diff with roundtrip verification and section statistics.
 pub fn diff_words(base: &str, edited: &str, opt: &DiffOptions) -> DiffResult {
+    match diff_words_with_limits(base, edited, opt, RunLimits::none()) {
+        Ok(result) => result,
+        // `RunLimits::none()` never trips, so this path is only reachable for oversized output.
+        Err(_) => DiffResult {
+            hunks: Vec::new(),
+            summary: summarize(&[], base, edited, false, 0),
+            sections: Vec::new(),
+        },
+    }
+}
+
+/// Cancellation-aware variant of [`diff_words`].
+///
+/// When `cancel` is set mid-computation, returns [`BridgeError::Canceled`] so a canceled A2A task
+/// aborts work promptly instead of completing a stale result.
+pub fn diff_words_with_cancel(
+    base: &str,
+    edited: &str,
+    opt: &DiffOptions,
+    cancel: Option<&AtomicBool>,
+) -> Result<DiffResult, BridgeError> {
+    let limits = RunLimits::none().with_cancel(CancelToken::from_opt(cancel));
+    diff_words_with_limits(base, edited, opt, limits)
+}
+
+/// Deadline- and cancellation-aware variant of [`diff_words`].
+///
+/// The [`Deadline`] is propagated into the Patience/Myers recursion through
+/// `similar::capture_diff_slices_deadline` and polled alongside the [`CancelToken`] at every
+/// [`CHECKPOINT_INTERVAL`] iterations of the surrounding loops. The result is also rejected when
+/// its serialized form would exceed [`MAX_RESULT_BYTES`].
+pub fn diff_words_with_limits(
+    base: &str,
+    edited: &str,
+    opt: &DiffOptions,
+    limits: RunLimits<'_>,
+) -> Result<DiffResult, BridgeError> {
     let base_owned;
     let edited_owned;
     let (base_ref, edited_ref) = if opt.normalize_input {
@@ -165,111 +435,242 @@ pub fn diff_words(base: &str, edited: &str, opt: &DiffOptions) -> DiffResult {
         (base, edited)
     };
 
-    let hunks = diff_texts_raw(base_ref, edited_ref, opt);
-    let roundtrip_ok = apply_hunks(base_ref, &hunks).as_deref() == Some(edited_ref);
-    let violations = boundary_violations(base_ref, edited_ref, &hunks);
+    let (hunks, hunk_est_bytes) =
+        diff_texts_raw_with_budget(base_ref, edited_ref, opt, limits, MAX_RESULT_BYTES)?;
+    limits.check()?;
+    let roundtrip_ok =
+        apply_hunks_with_limits(base_ref, &hunks, limits)?.as_deref() == Some(edited_ref);
+    let violations = boundary_violations_with_limits(base_ref, edited_ref, &hunks, limits)?;
     let summary = summarize(&hunks, base_ref, edited_ref, roundtrip_ok, violations.len());
-    let sections = section_stats(base_ref, &hunks);
+    let sections = section_stats_with_budget(
+        base_ref,
+        &hunks,
+        limits,
+        MAX_RESULT_BYTES.saturating_sub(hunk_est_bytes),
+    )?;
 
-    DiffResult {
+    let result = DiffResult {
         hunks,
         summary,
         sections,
-    }
+    };
+    check_result_bytes(&result)?;
+    Ok(result)
 }
 
 /// Extracts word-boundary-aligned edit hunks without re-normalizing the inputs.
 pub fn diff_texts_raw(base: &str, edited: &str, opt: &DiffOptions) -> Vec<EditHunk> {
+    diff_texts_raw_with_limits(base, edited, opt, RunLimits::none()).unwrap_or_default()
+}
+
+/// Cancellation-aware variant of [`diff_texts_raw`].
+pub fn diff_texts_raw_with_cancel(
+    base: &str,
+    edited: &str,
+    opt: &DiffOptions,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<EditHunk>, BridgeError> {
+    let limits = RunLimits::none().with_cancel(CancelToken::from_opt(cancel));
+    diff_texts_raw_with_limits(base, edited, opt, limits)
+}
+
+/// Deadline- and cancellation-aware variant of [`diff_texts_raw`].
+pub fn diff_texts_raw_with_limits(
+    base: &str,
+    edited: &str,
+    opt: &DiffOptions,
+    limits: RunLimits<'_>,
+) -> Result<Vec<EditHunk>, BridgeError> {
+    diff_texts_raw_with_budget(base, edited, opt, limits, MAX_RESULT_BYTES).map(|(h, _)| h)
+}
+
+fn diff_texts_raw_with_budget(
+    base: &str,
+    edited: &str,
+    opt: &DiffOptions,
+    limits: RunLimits<'_>,
+    max_bytes: usize,
+) -> Result<(Vec<EditHunk>, usize), BridgeError> {
+    limits.check()?;
     let oc: Vec<char> = base.chars().collect();
     let nc: Vec<char> = edited.chars().collect();
-    let raw = char_changes(base, edited, &oc, &nc);
-    let words = expand_to_words(&raw, &oc, &nc);
-    let merged = merge_gaps(&words, &oc, &nc, opt.merge_gap_words);
+    let raw = char_changes(base, edited, &oc, &nc, limits)?;
+    let words = expand_to_words(&raw, &oc, &nc, limits)?;
+    let merged = merge_gaps(&words, &oc, &nc, opt.merge_gap_words, limits)?;
+    // Enforce the hard hunk cap while preserving the roundtrip guarantee by coalescing.
+    let merged = bound_hunks(merged);
 
-    let para_prefix = para_prefix(&oc);
-    let headings = headings(&oc);
+    let para_prefix = para_prefix(&oc, limits)?;
+    let headings = headings_with_budget(&oc, limits, MAX_RESULT_BYTES)?;
 
-    merged
-        .iter()
-        .enumerate()
-        .map(|(i, sp)| {
-            let old: String = oc[sp.os..sp.oe].iter().collect();
-            let new: String = nc[sp.ns..sp.ne].iter().collect();
-            let kind = if sp.os == sp.oe {
-                EditKind::Insert
-            } else if sp.ns == sp.ne {
-                EditKind::Delete
-            } else {
-                EditKind::Replace
-            };
-            let (ss, se) = sentence_bounds(&oc, sp.os, sp.oe);
-            let (ts, te) = sentence_bounds(&nc, sp.ns, sp.ne);
-            let old_sentence: String = oc[ss..se].iter().collect();
-            let new_sentence: String = nc[ts..te].iter().collect();
-            let scale = classify(&oc, sp, &old, &new, &old_sentence);
-            let section_index = section_of(&headings, sp.os);
-            EditHunk {
-                id: i + 1,
-                kind,
-                scale,
-                spacing_only: old != new && strip_ws(&old) == strip_ws(&new),
-                paragraph: para_prefix[sp.os],
-                section: section_index.map(|k| headings[k].1.clone()),
-                section_index,
-                base_chars: [sp.os, sp.oe],
-                edited_chars: [sp.ns, sp.ne],
-                old,
-                new,
-                old_sentence: old_sentence.trim().to_string(),
-                new_sentence: new_sentence.trim().to_string(),
-                ctx_before: ctx_before(&oc, sp.os, opt.context_words),
-                ctx_after: ctx_after(&oc, sp.oe, opt.context_words),
+    let mut out = Vec::with_capacity(merged.len());
+    let mut est_bytes = 0usize;
+    for (i, sp) in merged.iter().enumerate() {
+        if i % CHECKPOINT_INTERVAL == 0 {
+            limits.check()?;
+        }
+        let old: String = oc[sp.os..sp.oe].iter().collect();
+        let new: String = nc[sp.ns..sp.ne].iter().collect();
+        let kind = if sp.os == sp.oe {
+            EditKind::Insert
+        } else if sp.ns == sp.ne {
+            EditKind::Delete
+        } else {
+            EditKind::Replace
+        };
+        let (ss, se) = sentence_bounds_with_limits(&oc, sp.os, sp.oe, limits)?;
+        let (ts, te) = sentence_bounds_with_limits(&nc, sp.ns, sp.ne, limits)?;
+        // Count words over the untruncated sentence span so long sentences are not misclassified.
+        let old_sentence_words = count_words_chars(&oc, ss, se, limits)?;
+        let old_sentence = truncate_chars(&oc, ss, se, MAX_SENTENCE_CHARS);
+        let new_sentence = truncate_chars(&nc, ts, te, MAX_SENTENCE_CHARS);
+        let scale = classify_with_limits(&oc, sp, &old, &new, old_sentence_words, limits)?;
+        let section_index = section_of(&headings, sp.os);
+        let section = section_index.map(|k| headings[k].1.clone());
+        let ctx_b = ctx_before_with_limits(&oc, sp.os, opt.context_words, limits)?;
+        let ctx_a = ctx_after_with_limits(&oc, sp.oe, opt.context_words, limits)?;
+        // Enforce bounded cumulative allocation while building hunks so pathological inputs fail
+        // immediately before accumulating multi-gigabyte vectors prior to `check_result_bytes`.
+        est_bytes = est_bytes.saturating_add(
+            old.len()
+                + new.len()
+                + old_sentence.len()
+                + new_sentence.len()
+                + ctx_b.len()
+                + ctx_a.len()
+                + section.as_deref().map_or(0, str::len)
+                + 96,
+        );
+        if est_bytes > max_bytes {
+            return Err(BridgeError::PayloadTooLarge {
+                limit: MAX_RESULT_BYTES,
+                actual: est_bytes,
+            });
+        }
+        out.push(EditHunk {
+            id: i + 1,
+            kind,
+            scale,
+            spacing_only: old != new && strip_ws(&old) == strip_ws(&new),
+            paragraph: para_prefix[sp.os],
+            section,
+            section_index,
+            base_chars: [sp.os, sp.oe],
+            edited_chars: [sp.ns, sp.ne],
+            old,
+            new,
+            old_sentence: old_sentence.trim().to_string(),
+            new_sentence: new_sentence.trim().to_string(),
+            ctx_before: ctx_b,
+            ctx_after: ctx_a,
+        });
+    }
+    Ok((out, est_bytes))
+}
+
+/// Collects at most `max_chars` Unicode scalar values starting at `start`.
+///
+/// Slicing is performed on the pre-collected `char` buffer, so truncation is always on a scalar
+/// boundary and can never panic on a multi-byte UTF-8 sequence.
+fn truncate_chars(c: &[char], start: usize, end: usize, max_chars: usize) -> String {
+    let end = end.min(start.saturating_add(max_chars)).min(c.len());
+    let start = start.min(end);
+    c[start..end].iter().collect()
+}
+
+/// Coalesces adjacent spans until at most [`MAX_HUNKS`] remain, preserving order and coverage.
+fn bound_hunks(mut spans: Vec<Span>) -> Vec<Span> {
+    if spans.len() <= MAX_HUNKS {
+        return spans;
+    }
+    // Merge consecutive groups of `group` spans into a single span.
+    let group = spans.len().div_ceil(MAX_HUNKS);
+    let mut out = Vec::with_capacity(spans.len().div_ceil(group));
+    let mut iter = spans.drain(..);
+    while let Some(mut cur) = iter.next() {
+        for _ in 1..group {
+            match iter.next() {
+                Some(next) => {
+                    cur.oe = cur.oe.max(next.oe);
+                    cur.ne = cur.ne.max(next.ne);
+                }
+                None => break,
             }
-        })
-        .collect()
+        }
+        out.push(cur);
+    }
+    out
 }
 
 /// Applies `hunks` to `base` and reconstructs the edited text. Returns `None` if any hunk
 /// range is out-of-order, out-of-bounds, or mismatches `base`.
 pub fn apply_hunks(base: &str, hunks: &[EditHunk]) -> Option<String> {
+    apply_hunks_with_limits(base, hunks, RunLimits::none())
+        .ok()
+        .flatten()
+}
+
+/// Limits-aware variant of [`apply_hunks`].
+pub fn apply_hunks_with_limits(
+    base: &str,
+    hunks: &[EditHunk],
+    limits: RunLimits<'_>,
+) -> Result<Option<String>, BridgeError> {
     let oc: Vec<char> = base.chars().collect();
     let mut out = String::new();
     let mut cur = 0usize;
-    for h in hunks {
+    for (i, h) in hunks.iter().enumerate() {
+        if i % CHECKPOINT_INTERVAL == 0 {
+            limits.check()?;
+        }
         let [s, e] = h.base_chars;
         if s < cur || s > e || e > oc.len() || oc[s..e].iter().collect::<String>() != h.old {
-            return None;
+            return Ok(None);
         }
         out.extend(&oc[cur..s]);
         out.push_str(&h.new);
         cur = e;
     }
     out.extend(&oc[cur..]);
-    Some(out)
+    Ok(Some(out))
 }
 
 /// Returns IDs of any hunks whose edges split the interior of a word/eojeol.
 /// By construction of `diff_texts_raw`, this must always be empty.
 pub fn boundary_violations(base: &str, edited: &str, hunks: &[EditHunk]) -> Vec<usize> {
+    boundary_violations_with_limits(base, edited, hunks, RunLimits::none()).unwrap_or_default()
+}
+
+/// Limits-aware variant of [`boundary_violations`].
+pub fn boundary_violations_with_limits(
+    base: &str,
+    edited: &str,
+    hunks: &[EditHunk],
+    limits: RunLimits<'_>,
+) -> Result<Vec<usize>, BridgeError> {
     let oc: Vec<char> = base.chars().collect();
     let nc: Vec<char> = edited.chars().collect();
     let at_edge = |c: &[char], i: usize| i == 0 || i >= c.len();
     let left_ok = |c: &[char], s: usize| at_edge(c, s) || ws(c[s - 1]) || ws(c[s]);
     let right_ok = |c: &[char], e: usize| at_edge(c, e) || ws(c[e]) || ws(c[e - 1]);
-    hunks
-        .iter()
-        .filter(|h| {
-            let [os, oe] = h.base_chars;
-            let [ns, ne] = h.edited_chars;
-            let in_range = oe <= oc.len() && ne <= nc.len() && os <= oe && ns <= ne;
-            !in_range
-                || !left_ok(&oc, os)
-                || !right_ok(&oc, oe)
-                || !left_ok(&nc, ns)
-                || !right_ok(&nc, ne)
-        })
-        .map(|h| h.id)
-        .collect()
+    let mut bad = Vec::new();
+    for (i, h) in hunks.iter().enumerate() {
+        if i % CHECKPOINT_INTERVAL == 0 {
+            limits.check()?;
+        }
+        let [os, oe] = h.base_chars;
+        let [ns, ne] = h.edited_chars;
+        let in_range = oe <= oc.len() && ne <= nc.len() && os <= oe && ns <= ne;
+        if !in_range
+            || !left_ok(&oc, os)
+            || !right_ok(&oc, oe)
+            || !left_ok(&nc, ns)
+            || !right_ok(&nc, ne)
+        {
+            bad.push(h.id);
+        }
+    }
+    Ok(bad)
 }
 
 /// Summarizes hunk distributions, edit rate, and preservation rate.
@@ -327,14 +728,35 @@ pub fn summarize(
 
 /// Computes per-heading body character counts and hunk densities.
 pub fn section_stats(base: &str, hunks: &[EditHunk]) -> Vec<SectionStat> {
+    section_stats_with_limits(base, hunks, RunLimits::none()).unwrap_or_default()
+}
+
+/// Deadline- and cancellation-aware variant of [`section_stats`].
+pub fn section_stats_with_limits(
+    base: &str,
+    hunks: &[EditHunk],
+    limits: RunLimits<'_>,
+) -> Result<Vec<SectionStat>, BridgeError> {
+    section_stats_with_budget(base, hunks, limits, MAX_RESULT_BYTES)
+}
+
+fn section_stats_with_budget(
+    base: &str,
+    hunks: &[EditHunk],
+    limits: RunLimits<'_>,
+    max_bytes: usize,
+) -> Result<Vec<SectionStat>, BridgeError> {
     let oc: Vec<char> = base.chars().collect();
-    let hs = headings(&oc);
+    let hs = headings_with_budget(&oc, limits, max_bytes)?;
     let mut segs: Vec<(Option<usize>, usize, usize)> = Vec::new();
     let first = hs.first().map_or(oc.len(), |h| h.0);
     if first > 0 {
         segs.push((None, 0, first));
     }
     for (k, (start, _)) in hs.iter().enumerate() {
+        if k % CHECKPOINT_INTERVAL == 0 {
+            limits.check()?;
+        }
         let line_end = oc[*start..]
             .iter()
             .position(|&c| c == '\n')
@@ -342,19 +764,39 @@ pub fn section_stats(base: &str, hunks: &[EditHunk]) -> Vec<SectionStat> {
         let next = hs.get(k + 1).map_or(oc.len(), |h| h.0);
         segs.push((Some(k), line_end, next));
     }
-    segs.into_iter()
-        .map(|(idx, a, b)| {
-            let chars = oc[a..b].iter().filter(|c| !c.is_whitespace()).count();
-            let n = hunks.iter().filter(|h| h.section_index == idx).count();
-            SectionStat {
-                index: idx,
-                heading: idx.map(|k| hs[k].1.clone()),
-                base_chars_nospace: chars,
-                hunk_count: n,
-                hunks_per_1000_chars: per_1000(n, chars),
-            }
-        })
-        .collect()
+    let mut hunk_counts: std::collections::HashMap<Option<usize>, usize> =
+        std::collections::HashMap::new();
+    for (i, h) in hunks.iter().enumerate() {
+        if i % CHECKPOINT_INTERVAL == 0 {
+            limits.check()?;
+        }
+        *hunk_counts.entry(h.section_index).or_insert(0) += 1;
+    }
+    let mut out = Vec::with_capacity(segs.len());
+    let mut est_bytes = 0usize;
+    for (i, (idx, a, b)) in segs.into_iter().enumerate() {
+        if i % CHECKPOINT_INTERVAL == 0 {
+            limits.check()?;
+        }
+        let heading = idx.map(|k| hs[k].1.clone());
+        est_bytes = est_bytes.saturating_add(heading.as_deref().map_or(0, str::len) + 96);
+        if est_bytes > max_bytes {
+            return Err(BridgeError::PayloadTooLarge {
+                limit: MAX_RESULT_BYTES,
+                actual: est_bytes,
+            });
+        }
+        let chars = oc[a..b].iter().filter(|c| !c.is_whitespace()).count();
+        let n = hunk_counts.get(&idx).copied().unwrap_or(0);
+        out.push(SectionStat {
+            index: idx,
+            heading,
+            base_chars_nospace: chars,
+            hunk_count: n,
+            hunks_per_1000_chars: per_1000(n, chars),
+        });
+    }
+    Ok(out)
 }
 
 pub fn per_1000(n: usize, chars: usize) -> Option<f64> {
@@ -373,18 +815,34 @@ fn section_of(headings: &[(usize, String)], at: usize) -> Option<usize> {
     headings.iter().rposition(|(start, _)| *start < at)
 }
 
-fn char_changes(base: &str, edited: &str, oc: &[char], nc: &[char]) -> Vec<Span> {
+fn char_changes(
+    base: &str,
+    edited: &str,
+    oc: &[char],
+    nc: &[char],
+    limits: RunLimits<'_>,
+) -> Result<Vec<Span>, BridgeError> {
+    limits.check()?;
     let ol: Vec<&str> = base.split_inclusive('\n').collect();
     let nl: Vec<&str> = edited.split_inclusive('\n').collect();
-    let ol_start = line_starts(&ol);
-    let nl_start = line_starts(&nl);
-    let line_ops = capture_diff_slices(Algorithm::Patience, &ol, &nl);
+    let ol_start = line_starts(&ol, limits)?;
+    let nl_start = line_starts(&nl, limits)?;
+    // The absolute deadline is handed straight to `similar`, so its recursive Patience/Myers
+    // implementations bail out internally instead of running to completion on pathological input.
+    let deadline = limits.similar_deadline();
+    let line_ops = capture_diff_slices_deadline(Algorithm::Patience, &ol, &nl, deadline);
     let mut out = Vec::new();
-    for (o, n) in cursor_changes(&line_ops) {
+    for (k, (o, n)) in cursor_changes(&line_ops, limits)?.into_iter().enumerate() {
+        if k % CHECKPOINT_INTERVAL == 0 {
+            limits.check()?;
+        }
         let (a, b) = (ol_start[o.start], ol_start[o.end]);
         let (c, d) = (nl_start[n.start], nl_start[n.end]);
-        let ops = capture_diff_slices(Algorithm::Myers, &oc[a..b], &nc[c..d]);
-        for (x, y) in cursor_changes(&ops) {
+        let ops = capture_diff_slices_deadline(Algorithm::Myers, &oc[a..b], &nc[c..d], deadline);
+        for (j, (x, y)) in cursor_changes(&ops, limits)?.into_iter().enumerate() {
+            if j % CHECKPOINT_INTERVAL == 0 {
+                limits.check()?;
+            }
             out.push(Span {
                 os: a + x.start,
                 oe: a + x.end,
@@ -393,26 +851,34 @@ fn char_changes(base: &str, edited: &str, oc: &[char], nc: &[char]) -> Vec<Span>
             });
         }
     }
-    out
+    Ok(out)
 }
 
-fn line_starts(lines: &[&str]) -> Vec<usize> {
+fn line_starts(lines: &[&str], limits: RunLimits<'_>) -> Result<Vec<usize>, BridgeError> {
     let mut v = Vec::with_capacity(lines.len() + 1);
     let mut acc = 0usize;
-    for l in lines {
+    for (i, l) in lines.iter().enumerate() {
+        if i % CHECKPOINT_INTERVAL == 0 {
+            limits.check()?;
+        }
         v.push(acc);
         acc += l.chars().count();
     }
     v.push(acc);
-    v
+    Ok(v)
 }
 
 /// Tracks sequential cursor positions across diff ops so opposite-side indices never drift
 /// on pure insert/delete ops produced by Patience diff.
-fn cursor_changes(ops: &[DiffOp]) -> Vec<(Range<usize>, Range<usize>)> {
+type SpanPairs = Vec<(Range<usize>, Range<usize>)>;
+
+fn cursor_changes(ops: &[DiffOp], limits: RunLimits<'_>) -> Result<SpanPairs, BridgeError> {
     let (mut oi, mut ni) = (0usize, 0usize);
     let mut out: Vec<(Range<usize>, Range<usize>)> = Vec::new();
-    for op in ops {
+    for (i, op) in ops.iter().enumerate() {
+        if i % CHECKPOINT_INTERVAL == 0 {
+            limits.check()?;
+        }
         let (tag, o, n) = op.as_tag_tuple();
         let (or, nr) = (oi..oi + o.len(), ni..ni + n.len());
         oi = or.end;
@@ -428,7 +894,7 @@ fn cursor_changes(ops: &[DiffOp]) -> Vec<(Range<usize>, Range<usize>)> {
             _ => out.push((or, nr)),
         }
     }
-    out
+    Ok(out)
 }
 
 fn ws(c: char) -> bool {
@@ -455,11 +921,26 @@ fn glue_right(s: &Span, oc: &[char], nc: &[char]) -> bool {
         || (s.ne == s.ns && s.ns > 0 && !ws(nc[s.ns - 1]))
 }
 
-fn expand_to_words(raw: &[Span], oc: &[char], nc: &[char]) -> Vec<Span> {
+fn expand_to_words(
+    raw: &[Span],
+    oc: &[char],
+    nc: &[char],
+    limits: RunLimits<'_>,
+) -> Result<Vec<Span>, BridgeError> {
     let mut left: Vec<Span> = Vec::with_capacity(raw.len());
-    for &sp in raw {
+    for (i, &sp) in raw.iter().enumerate() {
+        // The fixed-point expansion below can walk many characters; poll both loops often so a
+        // pathological run of contiguous non-whitespace never blocks cancel/deadline handling.
+        if i % CHECKPOINT_INTERVAL == 0 {
+            limits.check()?;
+        }
         let mut cur = sp;
+        let mut steps = 0usize;
         while glue_left(&cur, oc, nc) {
+            steps += 1;
+            if steps % CHECKPOINT_INTERVAL == 0 {
+                limits.check()?;
+            }
             let prev_end = left.last().map_or(0, |p| p.oe);
             if cur.os > prev_end {
                 cur.os -= 1;
@@ -476,12 +957,21 @@ fn expand_to_words(raw: &[Span], oc: &[char], nc: &[char]) -> Vec<Span> {
 
     let mut out: Vec<Span> = Vec::with_capacity(left.len());
     let mut i = 0usize;
+    let mut steps = 0usize;
     while i < left.len() {
+        steps += 1;
+        if steps % CHECKPOINT_INTERVAL == 0 {
+            limits.check()?;
+        }
         let mut cur = left[i];
         i += 1;
         loop {
             let mut changed = false;
             while glue_right(&cur, oc, nc) {
+                steps += 1;
+                if steps % CHECKPOINT_INTERVAL == 0 {
+                    limits.check()?;
+                }
                 let next_start = left.get(i).map_or(oc.len(), |n| n.os);
                 if cur.oe < next_start {
                     cur.oe += 1;
@@ -511,12 +1001,21 @@ fn expand_to_words(raw: &[Span], oc: &[char], nc: &[char]) -> Vec<Span> {
         }
         out.push(cur);
     }
-    out
+    Ok(out)
 }
 
-fn merge_gaps(spans: &[Span], oc: &[char], nc: &[char], max_gap_words: usize) -> Vec<Span> {
+fn merge_gaps(
+    spans: &[Span],
+    oc: &[char],
+    nc: &[char],
+    max_gap_words: usize,
+    limits: RunLimits<'_>,
+) -> Result<Vec<Span>, BridgeError> {
     let mut out: Vec<Span> = Vec::with_capacity(spans.len());
-    for &sp in spans {
+    for (i, &sp) in spans.iter().enumerate() {
+        if i % CHECKPOINT_INTERVAL == 0 {
+            limits.check()?;
+        }
         if let Some(last) = out.last_mut() {
             let gap: String = oc[last.oe..sp.os].iter().collect();
             let old_left: String = oc[last.os..last.oe].iter().collect();
@@ -530,7 +1029,7 @@ fn merge_gaps(spans: &[Span], oc: &[char], nc: &[char], max_gap_words: usize) ->
         }
         out.push(sp);
     }
-    out
+    Ok(out)
 }
 
 fn ends_with_sentence(s: &str) -> bool {
@@ -565,9 +1064,19 @@ fn word_before_ends(c: &[char], i: usize) -> bool {
     j > 0 && TERMINATORS.contains(&c[j - 1])
 }
 
-fn sentence_bounds(c: &[char], s0: usize, e0: usize) -> (usize, usize) {
+fn sentence_bounds_with_limits(
+    c: &[char],
+    s0: usize,
+    e0: usize,
+    limits: RunLimits<'_>,
+) -> Result<(usize, usize), BridgeError> {
     let mut s = s0;
+    let mut steps = 0usize;
     while s > 0 {
+        steps += 1;
+        if steps % CHECKPOINT_INTERVAL == 0 {
+            limits.check()?;
+        }
         let p = c[s - 1];
         if p == '\n' || (ws(p) && word_before_ends(c, s - 1)) {
             break;
@@ -578,6 +1087,10 @@ fn sentence_bounds(c: &[char], s0: usize, e0: usize) -> (usize, usize) {
     let range_ends = e0 > s0 && (e0 == c.len() || ws(c[e0])) && word_before_ends(c, e0);
     if !range_ends {
         while e < c.len() {
+            steps += 1;
+            if steps % CHECKPOINT_INTERVAL == 0 {
+                limits.check()?;
+            }
             let ch = c[e];
             if ch == '\n' || (ws(ch) && word_before_ends(c, e)) {
                 break;
@@ -585,15 +1098,18 @@ fn sentence_bounds(c: &[char], s0: usize, e0: usize) -> (usize, usize) {
             e += 1;
         }
     }
-    (s, e)
+    Ok((s, e))
 }
 
-fn para_prefix(c: &[char]) -> Vec<usize> {
+fn para_prefix(c: &[char], limits: RunLimits<'_>) -> Result<Vec<usize>, BridgeError> {
     let mut out = Vec::with_capacity(c.len() + 1);
     let mut count = 0usize;
     let mut nl_in_run = 0usize;
     let mut counted_run = false;
-    for &ch in c {
+    for (i, &ch) in c.iter().enumerate() {
+        if i % CHECKPOINT_INTERVAL == 0 {
+            limits.check()?;
+        }
         out.push(count);
         if ws(ch) {
             if ch == '\n' {
@@ -609,67 +1125,138 @@ fn para_prefix(c: &[char]) -> Vec<usize> {
         }
     }
     out.push(count);
-    out
+    Ok(out)
 }
 
-fn paragraph_text(c: &[char], s0: usize, e0: usize) -> String {
+fn paragraph_text_with_limits(
+    c: &[char],
+    s0: usize,
+    e0: usize,
+    limits: RunLimits<'_>,
+) -> Result<String, BridgeError> {
     let is_break_at = |i: usize| i + 1 < c.len() && c[i] == '\n' && c[i + 1] == '\n';
     let mut s = s0;
+    let mut steps = 0usize;
     while s > 0 && !(s >= 2 && c[s - 1] == '\n' && c[s - 2] == '\n') {
+        steps += 1;
+        if steps % CHECKPOINT_INTERVAL == 0 {
+            limits.check()?;
+        }
         s -= 1;
     }
     let mut e = e0;
     while e < c.len() && !is_break_at(e) {
+        steps += 1;
+        if steps % CHECKPOINT_INTERVAL == 0 {
+            limits.check()?;
+        }
         e += 1;
     }
-    c[s..e].iter().collect::<String>().trim().to_string()
+    Ok(c[s..e].iter().collect::<String>().trim().to_string())
 }
 
-fn classify(oc: &[char], sp: &Span, old: &str, new: &str, old_sentence: &str) -> EditScale {
+fn count_words_chars(
+    c: &[char],
+    s: usize,
+    e: usize,
+    limits: RunLimits<'_>,
+) -> Result<usize, BridgeError> {
+    let mut words = 0usize;
+    let mut in_word = false;
+    for (i, &ch) in c[s..e].iter().enumerate() {
+        if i % CHECKPOINT_INTERVAL == 0 {
+            limits.check()?;
+        }
+        let is_w = !ch.is_whitespace();
+        if is_w && !in_word {
+            words += 1;
+        }
+        in_word = is_w;
+    }
+    Ok(words)
+}
+
+fn classify_with_limits(
+    oc: &[char],
+    sp: &Span,
+    old: &str,
+    new: &str,
+    old_sentence_words: usize,
+    limits: RunLimits<'_>,
+) -> Result<EditScale, BridgeError> {
     let has_break = |s: &str| tokenize(s).iter().any(|t| is_para_break(t));
     if has_break(old) || has_break(new) {
-        return EditScale::Paragraph;
+        return Ok(EditScale::Paragraph);
     }
     let old_toks = tokenize(old);
     let new_toks = tokenize(new);
     let ow = old_toks.iter().filter(|t| is_word(t)).count();
-    if sp.oe > sp.os && ow >= 3 && paragraph_text(oc, sp.os, sp.oe) == old.trim() {
-        return EditScale::Paragraph;
+    if sp.oe > sp.os
+        && ow >= 3
+        && paragraph_text_with_limits(oc, sp.os, sp.oe, limits)? == old.trim()
+    {
+        return Ok(EditScale::Paragraph);
     }
     let ot = old_toks.iter().filter(|t| ends_sentence(t)).count();
     let nt = new_toks.iter().filter(|t| ends_sentence(t)).count();
     if ot != nt || ot >= 2 || nt >= 2 {
-        return EditScale::Sentence;
+        return Ok(EditScale::Sentence);
     }
-    let sent_words = tokenize(old_sentence).iter().filter(|t| is_word(t)).count();
-    if ow >= 3 && ow * 10 >= sent_words.max(1) * 6 {
-        return EditScale::Sentence;
+    if ow >= 3 && ow * 10 >= old_sentence_words.max(1) * 6 {
+        return Ok(EditScale::Sentence);
     }
-    EditScale::Inline
+    Ok(EditScale::Inline)
 }
 
-fn headings(c: &[char]) -> Vec<(usize, String)> {
+fn headings_with_budget(
+    c: &[char],
+    limits: RunLimits<'_>,
+    max_bytes: usize,
+) -> Result<Vec<(usize, String)>, BridgeError> {
     let mut out = Vec::new();
+    let mut est_bytes = 0usize;
     let mut i = 0usize;
+    let mut steps = 0usize;
     while i < c.len() {
+        steps += 1;
+        if steps % CHECKPOINT_INTERVAL == 0 {
+            limits.check()?;
+        }
         let start = i;
         while i < c.len() && c[i] != '\n' {
+            steps += 1;
+            if steps % CHECKPOINT_INTERVAL == 0 {
+                limits.check()?;
+            }
             i += 1;
         }
         if c.get(start) == Some(&'#') {
-            out.push((
-                start,
-                c[start..i].iter().collect::<String>().trim().to_string(),
-            ));
+            let heading = truncate_chars(c, start, i, MAX_HEADING_CHARS)
+                .trim()
+                .to_string();
+            est_bytes = est_bytes.saturating_add(heading.len() + 96);
+            if est_bytes > max_bytes {
+                return Err(BridgeError::PayloadTooLarge {
+                    limit: MAX_RESULT_BYTES,
+                    actual: est_bytes,
+                });
+            }
+            out.push((start, heading));
         }
         i += 1;
     }
-    out
+    Ok(out)
 }
 
 const CTX_WINDOW: usize = 400;
 
-fn ctx_before(c: &[char], at: usize, n_words: usize) -> String {
+fn ctx_before_with_limits(
+    c: &[char],
+    at: usize,
+    n_words: usize,
+    limits: RunLimits<'_>,
+) -> Result<String, BridgeError> {
+    limits.check()?;
     let from = at.saturating_sub(CTX_WINDOW);
     let s: String = c[from..at].iter().collect();
     let s = s.rsplit("\n\n").next().unwrap_or("");
@@ -680,10 +1267,16 @@ fn ctx_before(c: &[char], at: usize, n_words: usize) -> String {
         k -= 1;
         words += usize::from(is_word(toks[k]));
     }
-    toks[k..].concat().trim().to_string()
+    Ok(toks[k..].concat().trim().to_string())
 }
 
-fn ctx_after(c: &[char], at: usize, n_words: usize) -> String {
+fn ctx_after_with_limits(
+    c: &[char],
+    at: usize,
+    n_words: usize,
+    limits: RunLimits<'_>,
+) -> Result<String, BridgeError> {
+    limits.check()?;
     let to = (at + CTX_WINDOW).min(c.len());
     let s: String = c[at..to].iter().collect();
     let s = s.split("\n\n").next().unwrap_or("");
@@ -694,13 +1287,14 @@ fn ctx_after(c: &[char], at: usize, n_words: usize) -> String {
         words += usize::from(is_word(toks[k]));
         k += 1;
     }
-    toks[..k].concat().trim().to_string()
+    Ok(toks[..k].concat().trim().to_string())
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
     fn pairs(r: &DiffResult) -> Vec<(&str, &str)> {
         r.hunks
@@ -779,6 +1373,76 @@ mod tests {
     }
 
     #[test]
+    fn hunk_count_is_capped_and_roundtrip_still_holds() {
+        // Build far more than MAX_HUNKS isolated one-word edits (merge_gap_words = 0 keeps them
+        // separate because each gap holds one unchanged word).
+        let n = MAX_HUNKS + 1000;
+        let mut base = String::new();
+        let mut edited = String::new();
+        for i in 0..n {
+            base.push_str(&format!("old{i} keep{i} "));
+            edited.push_str(&format!("new{i} keep{i} "));
+        }
+        let opt = DiffOptions {
+            merge_gap_words: 0,
+            ..DiffOptions::default()
+        };
+        let res = diff_words(&base, &edited, &opt);
+        assert!(res.hunks.len() <= MAX_HUNKS, "hunks={}", res.hunks.len());
+        assert!(res.summary.roundtrip_ok);
+        assert_eq!(res.summary.boundary_violation_count, 0);
+        assert_eq!(
+            apply_hunks(&base, &res.hunks).as_deref(),
+            Some(edited.as_str())
+        );
+    }
+
+    #[test]
+    fn sentence_fields_are_char_bounded_on_utf8_boundaries() {
+        let filler = "가나다 ".repeat(300);
+        let base = format!("OLD {filler}끝.");
+        let edited = format!("NEW {filler}끝.");
+        let res = diff_words(&base, &edited, &DiffOptions::default());
+        assert_eq!(res.hunks.len(), 1);
+        let h = &res.hunks[0];
+        assert!(h.old_sentence.chars().count() <= MAX_SENTENCE_CHARS);
+        assert!(h.new_sentence.chars().count() <= MAX_SENTENCE_CHARS);
+        // Re-encoding must be lossless (no replacement chars from mid-scalar truncation).
+        assert!(!h.old_sentence.contains('\u{fffd}'));
+        assert!(res.summary.roundtrip_ok);
+    }
+
+    #[test]
+    fn trailing_newline_is_ignored_by_default_but_visible_without_normalization() {
+        let a = "첫 줄\n둘째 줄";
+        let b = "첫 줄\n둘째 줄\n";
+        let normalized = diff_words(a, b, &DiffOptions::default());
+        assert!(normalized.hunks.is_empty());
+
+        let raw_opt = DiffOptions {
+            normalize_input: false,
+            ..DiffOptions::default()
+        };
+        let raw = diff_words(a, b, &raw_opt);
+        assert_eq!(raw.hunks.len(), 1);
+        assert!(raw.summary.roundtrip_ok);
+        assert_eq!(apply_hunks(a, &raw.hunks).as_deref(), Some(b));
+    }
+
+    #[test]
+    fn cooperative_cancel_aborts_diff() {
+        let flag = AtomicBool::new(true);
+        let err = diff_words_with_cancel("a b c", "a d c", &DiffOptions::default(), Some(&flag))
+            .unwrap_err();
+        assert!(matches!(err, BridgeError::Canceled(_)));
+
+        // A non-canceled flag changes nothing.
+        let live = AtomicBool::new(false);
+        let ok = diff_words_with_cancel("a b c", "a d c", &DiffOptions::default(), Some(&live));
+        assert!(ok.is_ok());
+    }
+
+    #[test]
     fn empty_base_insertion_roundtrips() {
         let res = diff_words("", "새 문장입니다.", &DiffOptions::default());
         assert_eq!(res.hunks.len(), 1);
@@ -786,5 +1450,69 @@ mod tests {
         assert!(res.summary.roundtrip_ok);
         assert_eq!(res.summary.edit_rate, 1.0);
         assert_eq!(res.summary.preservation_rate, 0.0);
+    }
+
+    #[test]
+    fn heading_length_is_bounded_to_prevent_multiplication_oom() {
+        let huge_heading = format!("# {}", "제목".repeat(1000));
+        let base = format!("{huge_heading}\n\nalpha one keep beta one");
+        let edited = format!("{huge_heading}\n\nalpha two keep beta two");
+        let res = diff_words(&base, &edited, &DiffOptions::default());
+        assert_eq!(res.hunks.len(), 2);
+        for h in &res.hunks {
+            let sec = h.section.as_deref().unwrap();
+            assert!(sec.chars().count() <= MAX_HEADING_CHARS);
+        }
+    }
+
+    #[test]
+    fn excessive_heading_count_fails_before_full_section_allocation() {
+        let many_headings = "#\n".repeat(300_000);
+        let err = diff_words_with_limits(
+            &many_headings,
+            "",
+            &DiffOptions::default(),
+            RunLimits::none(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, BridgeError::PayloadTooLarge { .. }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn long_sentence_uses_full_word_count_for_scale_classification() {
+        // 200 changed 2-letter words (600 chars) + 400 unchanged 7-letter words (3200 chars):
+        // truncated <=1024-char prefix sees ~200/253 (79% >= 60%, false Sentence),
+        // while untruncated sentence sees 200/600 (33.3% < 60%, true Inline).
+        let changed_old: Vec<String> = (0..200)
+            .map(|i| {
+                let a = (b'a' + (i / 26) as u8) as char;
+                let b = (b'a' + (i % 26) as u8) as char;
+                format!("{a}{b}")
+            })
+            .collect();
+        let changed_new: Vec<String> = (0..200)
+            .map(|i| {
+                let a = (b'A' + (i / 26) as u8) as char;
+                let b = (b'A' + (i % 26) as u8) as char;
+                format!("{a}{b}")
+            })
+            .collect();
+        let tail_words: Vec<String> = (0..400)
+            .map(|i| {
+                let c1 = (b'a' + ((i / 26) % 26) as u8) as char;
+                let c2 = (b'a' + (i % 26) as u8) as char;
+                format!("tailk{c1}{c2}")
+            })
+            .collect();
+        let tail = tail_words.join(" ");
+        let base = format!("{} {tail}.", changed_old.join(" "));
+        let edited = format!("{} {tail}.", changed_new.join(" "));
+        let res = diff_words(&base, &edited, &DiffOptions::default());
+        assert_eq!(res.hunks.len(), 1);
+        assert!(res.hunks[0].old_sentence.chars().count() <= MAX_SENTENCE_CHARS);
+        assert_eq!(res.hunks[0].scale, EditScale::Inline);
     }
 }

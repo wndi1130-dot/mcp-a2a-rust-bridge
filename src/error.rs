@@ -7,10 +7,26 @@ use std::fmt;
 pub enum BridgeError {
     InvalidInput(String),
     InvalidJson(String),
-    PayloadTooLarge { limit: usize, actual: usize },
+    PayloadTooLarge {
+        limit: usize,
+        actual: usize,
+    },
     MethodNotFound(String),
     TaskNotFound(String),
-    InvalidStateTransition { from: String, to: String },
+    InvalidStateTransition {
+        from: String,
+        to: String,
+    },
+    /// A transition was attempted with a stale execution generation (e.g. an older
+    /// worker thread completing after the task was restarted).
+    StaleGeneration {
+        expected: u64,
+        actual: u64,
+    },
+    /// A task capability check failed (owner ID or bearer token mismatch).
+    Unauthorized(String),
+    /// Cooperative cancellation requested by the caller.
+    Canceled(String),
     Protocol(String),
     HttpParse(String),
     Timeout(String),
@@ -29,6 +45,9 @@ impl BridgeError {
             Self::InvalidStateTransition { .. } => -32002,
             Self::PayloadTooLarge { .. } => -32003,
             Self::Timeout(_) => -32004,
+            Self::Canceled(_) => -32005,
+            Self::StaleGeneration { .. } => -32006,
+            Self::Unauthorized(_) => -32007,
             Self::Io(_) => -32603,
         }
     }
@@ -50,6 +69,12 @@ impl fmt::Display for BridgeError {
             Self::InvalidStateTransition { from, to } => {
                 write!(f, "invalid task state transition: {from} -> {to}")
             }
+            Self::StaleGeneration { expected, actual } => write!(
+                f,
+                "stale execution generation: expected {expected}, task is at {actual}"
+            ),
+            Self::Unauthorized(msg) => write!(f, "unauthorized: {msg}"),
+            Self::Canceled(msg) => write!(f, "canceled: {msg}"),
             Self::Protocol(msg) => write!(f, "protocol error: {msg}"),
             Self::HttpParse(msg) => write!(f, "HTTP parse error: {msg}"),
             Self::Timeout(msg) => write!(f, "timeout: {msg}"),

@@ -13,6 +13,8 @@ keywords = ["mcp", "a2a", "agents", "eval", "diff"]
 categories = ["command-line-utilities", "development-tools", "text-processing"]
 
 [dependencies]
+# OS CSPRNG backing unguessable task IDs without local unsafe code.
+getrandom = "0.2"
 # Structured JSON-RPC 2.0 / MCP / A2A serialization with zero hand-rolled escaping.
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
